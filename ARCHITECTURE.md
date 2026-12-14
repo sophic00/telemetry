@@ -1,14 +1,14 @@
-# Pi Telemetry Extension — Architecture
+# Pi Telemetry — Architecture
 
-A lightweight, **LLM-invisible** Pi extension that logs raw session events to a single local SQLite database and answers predefined metrics via `/telemetry`.
+A **local-first, LLM-invisible** Pi extension paired with a **Cloudflare Worker + D1 (SQLite)** ingest API and stats web dashboard.
 
 ## Design Principles
 
-- **Pure SQLite inside Pi:** Uses Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`). Zero external dependencies.
-- **Raw events only:** Stores atomic facts (prompts, LLM calls, tool calls, active runtime slices). No duplicate pre-aggregated counter tables.
+- **Local-first SQLite inside Pi:** Uses Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`). Zero external runtime dependencies.
+- **Cloudflare D1 sync:** An identical SQLite schema runs in Cloudflare D1 (`app/migrations/0001_initial.sql`) using deterministic/UUID `TEXT` primary keys and `updated_at_ms` watermarks so multi-machine syncs and retries are idempotent.
 - **100% invisible to the LLM:** Registers zero tools, injects zero prompt text, and writes zero messages into conversation history.
-- **Metadata only:** Never stores raw prompt text, model replies, tool arguments, or file contents by default.
-- **Analytics-ready:** Schema includes append-only IDs and `updated_at_ms` so a separate `systemd` background job can sync SQLite → DuckDB every 2–3 hours without locking Pi.
+- **Metadata only:** Never stores raw prompt text, model replies, tool arguments, or file contents.
+- **Offline-safe & crash-resilient:** Runs write locally first, heartbeat every 20s, recover dead-PID runs on next startup, and sync batches to `/api/ingest` on `agent_settled`, `session_shutdown`, or `/telemetry sync`.
 
 ---
 
@@ -22,12 +22,14 @@ flowchart LR
         SA["Subagent / Print (Project B)"]
     end
 
-    T1 -->|"WAL + busy_timeout"| DB[("telemetry.sqlite\nRaw Fact Tables")]
+    T1 -->|"WAL + busy_timeout"| DB[("~/.pi/agent/telemetry.sqlite\nLocal Raw Fact Tables")]
     T2 -->|"WAL + busy_timeout"| DB
     SA -->|"WAL + busy_timeout"| DB
 
-    DB -->|"Predefined SQL"| CMD["/telemetry inside Pi\nDay · Week · Month · Project · Model · Tool"]
-    DB -.->|"Read-only snapshot\n(Separate systemd timer, every 2–3h)"| DUCK[("DuckDB\n(Future OLAP)")]
+    DB -->|"Predefined SQL"| CMD["/telemetry inside Pi\ntoday · week · month · projects · models · tools · status · sync"]
+    DB -.->|"Non-blocking HTTPS batch sync\n(Bearer INGEST_TOKEN)"| WORKER["Cloudflare Worker\nPOST /api/ingest & GET /api/stats/*"]
+    WORKER --> D1[("Cloudflare D1\nManaged SQLite")]
+    WORKER --> UI["Workers Static Assets\nStats Dashboard"]
 ```
 
 ---
@@ -45,7 +47,7 @@ flowchart LR
     end
 
     LOOP -.->|"ui_prompt_start / end"| PAUSE["Pause timer while\nwaiting on human dialog"]
-    LOOP -->|"All retries & follow-ups done"| SET["agent_settled\nStop timer · Split midnight · Sync usage entries"]
+    LOOP -->|"All retries & follow-ups done"| SET["agent_settled\nStop timer · Split midnight · Sync D1"]
 ```
 
 ---
@@ -55,47 +57,24 @@ flowchart LR
 | Metric | Capture Point | Key Rules |
 |---|---|---|
 | **Prompts** | `message_end` (`role = "user"`) + `input` metadata | Counts normal, `steer`, and `followUp` prompts. Ignores `/commands`, `!bash`, retries, and compactions. |
-| **Tokens & Cost** | `message_end` (`assistant`), `session_compact`, `session_tree`, `toolResult.usage`, `usage` entries | Stores `model_id` and `thinking_level` separately so model totals merge across all effort levels. Never double-counts `reasoning` (already inside `output`). |
-| **Tool Calls** | `tool_execution_end` (+ `tool_call` gate) | Always fires—even for blocked, aborted, or invalid calls. Tracks `parent_tool_call_id` so nested `codemode` calls don't double-count totals. |
-| **Agent Hours** | `agent_start` → `agent_settled` | Separate row per session/run so concurrent sessions sum (`1h + 1h = 2h`). Splits across `00:00` local midnight. Recovers crashed runs from 20s heartbeats. |
-| **Future Metrics** | `telemetry_events` + `metadata_json` | Open catch-all table + JSON metadata column + forward-only `schema_migrations`. |
+| **Tokens & Cost** | `message_end` (`assistant`), `session_compact`, `session_tree`, `toolResult.usage`, `usage` entries | Stores physical `model_id` (`responseModel ?? model`), `selected_model`, and `thinking_level` separately so model totals merge across all effort levels. Never double-counts `reasoning` (already inside `output`). Deduplicates parent `usage_entry:subagent` rows when child subagent `llm_calls` exist. |
+| **Tool Calls** | `tool_execution_end` (+ `tool_call` + `tool_execution_start`) | Always fires—even for blocked, aborted, or invalid calls. Tracks `parent_tool_call_id` so nested `codemode` leaf calls are counted without double-counting the outer `codemode` wrapper. |
+| **Agent Hours** | `agent_start` → `agent_settled` | Separate row per `(run_id, session_id)` so concurrent sessions sum (`1h + 1h = 2h`). Excludes `ui_prompt_start` → `ui_prompt_end` human dialog wait intervals. Splits across `00:00` local midnight and recovers crashed dead-PID runs from 20s heartbeats. |
+| **Future Metrics** | `telemetry_events` + `metadata_json` | Open catch-all table + forward-only `schema_migrations` + D1 SQL migrations. |
 
 ---
 
-## SQLite Schema Map
+## Shared SQLite / D1 Schema
 
-```mermaid
-erDiagram
-    projects ||--o{ sessions : "groups"
-    sessions ||--o{ prompts : "has"
-    sessions ||--o{ llm_calls : "spends"
-    sessions ||--o{ tool_calls : "executes"
-    sessions ||--o{ agent_runs : "runs"
-    agent_runs ||--o{ agent_run_daily_slices : "splits at midnight"
-    sessions ||--o{ telemetry_events : "logs extra"
-```
-
-### Tables
-
-| Table | Type | Purpose | Sync Mode (Future DuckDB) |
+| Table | Type | Purpose | Sync / Conflict Rule |
 |---|---|---|---|
-| `schema_migrations` | System | Tracks applied SQL schema versions | Skip / read-only |
-| `projects` | Dimension | Maps repo root / `cwd` to clean project names | Upsert by `updated_at_ms` |
-| `sessions` | Dimension | Logical session (`mode`, `git_branch`, `is_subagent`, `is_ephemeral`) | Upsert by `updated_at_ms` |
-| `prompts` | Fact | One row per confirmed user prompt (`local_date`, `delivery_mode`, `char_count`) | Append-only by `id` |
-| `llm_calls` | Fact | Tokens, cost, `provider`, `model_id`, `thinking_level`, `stop_reason`, `ttft_ms` | Append-only by `id` |
-| `tool_calls` | Fact | `tool_name`, `parent_tool_call_id`, `duration_ms`, `is_error`, `blocked` | Append-only by `id` |
-| `agent_runs` | Fact | Active run span (`started_at_ms`, `ended_at_ms`, `last_heartbeat_ms`, `ui_wait_ms`, `status`) | Upsert by `updated_at_ms` |
-| `agent_run_daily_slices` | Fact | Midnight-split active milliseconds (`(run_id, local_date)` PK) | Upsert by `updated_at_ms` |
-| `telemetry_events` | Catch-all | Generic events (HTTP `429`/`5xx`, compactions, `/commands`, future metrics) | Append-only by `id` |
+| `projects` | Dimension | Maps Git repo root (collapsing worktrees & subdirs) or `cwd` to clean project names | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
+| `sessions` | Dimension | Logical session (`mode`, `git_branch`, `is_subagent`, `parent_session_id`, `is_ephemeral`) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
+| `prompts` | Fact | One row per confirmed user prompt (`local_date`, `delivery_mode`, `char_count`) | `INSERT OR IGNORE` by `id` |
+| `llm_calls` | Fact | Tokens, cost, `provider`, `model_id`, `thinking_level`, `stop_reason`, `deduped` | `INSERT OR IGNORE` by `id` |
+| `tool_calls` | Fact | `tool_name`, `parent_tool_call_id`, `duration_ms`, `is_error`, `blocked` | `INSERT OR IGNORE` by `id` |
+| `agent_runs` | Fact | Active run span (`started_at_ms`, `ended_at_ms`, `last_heartbeat_ms`, `ui_wait_ms`, `status`) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
+| `agent_run_daily_slices` | Fact | Midnight-split active milliseconds (`(run_id, local_date)` PK) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
+| `telemetry_events` | Catch-all | Generic events (compactions, provider HTTP `>=400` errors, future metrics) | `INSERT OR IGNORE` by `id` |
 
----
-
-## Rollup Queries & `/telemetry`
-
-- Queries aggregate directly over `local_date` (local calendar day captured at event time):
-  - **Day / Week / Month:** Prompts, Tokens, Cost, Agent Hours
-  - **By Project:** Prompts, Tokens, Cost, Agent Hours
-  - **By Model:** Tokens & Cost grouped by `(provider, model_id)` across all `thinking_level`s
-  - **By Tool:** Per-tool counts, nested `codemode` breakdown, error rate, and grand total
-- `/telemetry` prints summary tables directly via Pi's UI without touching LLM context.
+Local-only SQLite tables (not synced to D1): `schema_migrations`, `sync_state`.
