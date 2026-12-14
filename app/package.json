@@ -1,0 +1,22 @@
+{
+  "name": "pi-telemetry-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "cf-typegen": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply pi-telemetry-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply pi-telemetry-db --remote",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.0.0",
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "typescript": "^5.8.2",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.156.0"
+  }
+}

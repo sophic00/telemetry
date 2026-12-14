@@ -1,0 +1,4 @@
+# Local development secrets for `wrangler dev` (never commit `.dev.vars`)
+INGEST_TOKEN=dev-ingest-token
+# Optional: set DASHBOARD_TOKEN to require Bearer token on /api/stats/*
+# DASHBOARD_TOKEN=
