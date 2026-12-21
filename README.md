@@ -31,7 +31,7 @@ ln -s /home/vaibhav/work/telemetry/extension ~/.pi/agent/extensions/telemetry
 {
   "enabled": true,
   "syncEnabled": true,
-  "syncUrl": "https://pi-telemetry.<your-subdomain>.workers.dev",
+  "syncUrl": "https://stats.sophic.dev",
   "syncToken": "replace-with-your-ingest-token"
 }
 ```
@@ -62,7 +62,7 @@ Open `http://127.0.0.1:8787` to view the dashboard. To point your local Pi exten
 
 ```bash
 cd app
-npx wrangler d1 create pi-telemetry-db
+npx wrangler d1 create telemetry-db
 # Paste the output database_id into app/wrangler.jsonc under d1_databases[0].database_id
 npm run db:migrate:remote
 npx wrangler secret put INGEST_TOKEN

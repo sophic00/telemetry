@@ -37,7 +37,7 @@ Implementation status in `/home/vaibhav/work/telemetry`.
 Run from `/home/vaibhav/work/telemetry/app`:
 
 ```bash
-npx wrangler d1 create pi-telemetry-db
+npx wrangler d1 create telemetry-db
 # Copy the returned database_id into app/wrangler.jsonc under d1_databases[0].database_id
 npm run db:migrate:remote
 npx wrangler secret put INGEST_TOKEN
@@ -51,7 +51,7 @@ Then configure `~/.pi/agent/telemetry.json` on each machine:
 ```json
 {
   "syncEnabled": true,
-  "syncUrl": "https://pi-telemetry.<your-subdomain>.workers.dev",
+  "syncUrl": "https://stats.sophic.dev",
   "syncToken": "<same INGEST_TOKEN>"
 }
 ```

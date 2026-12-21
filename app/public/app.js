@@ -3,7 +3,7 @@ const state = {
   project: "all",
   metric: "costTotal",
   tab: "tools",
-  token: sessionStorage.getItem("pi_telemetry_dashboard_token") || "",
+  token: sessionStorage.getItem("telemetry_dashboard_token") || "",
   summary: null,
   projects: [],
   models: [],
@@ -142,7 +142,7 @@ function renderChart() {
 
   if (series.length === 0) {
     container.innerHTML =
-      '<div class="empty-state">No activity recorded for this range. Run a Pi session with telemetry enabled and sync to D1.</div>';
+      '<div class="empty-state">No activity recorded for this range. Run an agent session with telemetry enabled and sync to D1.</div>';
     readout.textContent = "No daily data available.";
     return;
   }
@@ -431,7 +431,7 @@ document.getElementById("auth-form").addEventListener("submit", (e) => {
   const val = document.getElementById("token-input").value.trim();
   if (!val) return;
   state.token = val;
-  sessionStorage.setItem("pi_telemetry_dashboard_token", val);
+  sessionStorage.setItem("telemetry_dashboard_token", val);
   void loadAll();
 });
 

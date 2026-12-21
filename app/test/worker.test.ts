@@ -11,7 +11,7 @@ function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-describe("Pi Telemetry Worker & D1", () => {
+describe("Telemetry Worker & D1", () => {
   beforeAll(async () => {
     const migrations = Reflect.get(env, "TEST_MIGRATIONS") as Array<{ name: string; queries: string[] }>;
     await applyD1Migrations(env.DB, migrations);
@@ -21,7 +21,7 @@ describe("Pi Telemetry Worker & D1", () => {
     const res = await SELF.fetch("https://example.com/api/health");
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ ok: true, service: "pi-telemetry" });
+    expect(body).toEqual({ ok: true, service: "telemetry" });
   });
 
   it("rejects unauthorized /api/ingest requests", async () => {

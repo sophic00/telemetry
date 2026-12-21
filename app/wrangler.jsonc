@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "pi-telemetry",
+  "name": "telemetry",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-14",
   "compatibility_flags": ["nodejs_compat"],
@@ -12,9 +12,15 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "pi-telemetry-db",
-      "database_id": "b3bd25fa-e7da-43b8-947c-675b10d33cc4",
+      "database_name": "telemetry-db",
+      "database_id": "d0f631fa-62d6-461d-832c-94812643f8b7",
       "migrations_dir": "./migrations"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "stats.sophic.dev",
+      "custom_domain": true
     }
   ],
   "assets": {

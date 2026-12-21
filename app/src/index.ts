@@ -9,7 +9,7 @@ export default {
 
     try {
       if (pathname === "/api/health" && request.method === "GET") {
-        return Response.json({ ok: true, service: "pi-telemetry" });
+        return Response.json({ ok: true, service: "telemetry" });
       }
 
       if (pathname === "/api/ingest") {
