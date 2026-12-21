@@ -1,0 +1,49 @@
+{
+  "agent-telemetry": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/agent-telemetry hook antigravity SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/agent-telemetry hook antigravity PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-telemetry hook antigravity PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-telemetry hook antigravity PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/agent-telemetry hook antigravity Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
