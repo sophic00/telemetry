@@ -4,8 +4,8 @@ A **local-first, LLM-invisible** multi-agent telemetry system supporting **Pi**,
 
 ## Design Principles
 
-- **Shared zero-dependency core (`core/`):** Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`), forward-only migrations (v1 -> v2 adds `sessions.agent`), FK-safe batched D1 sync, and Git repo root grouping.
-- **Cloudflare D1 sync:** Identical relational schema in Cloudflare D1 (`app/migrations/0001_initial.sql` + `0002_add_agent.sql`) using namespaced deterministic/UUID `TEXT` primary keys (`pi` raw IDs, `cc:*`, `ag:*`, `oc:*`) and `updated_at_ms` watermarks so multi-machine syncs and retries are idempotent.
+- **Shared zero-dependency core (`core/`):** Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`), forward-only migrations (v1 -> v2 adds `sessions.agent`, v2 -> v3 adds dirty-entity rollup sync tracking), FK-safe batched D1 rollup sync, and Git repo root grouping.
+- **Rollup-first Cloudflare D1 (`app/`):** Local SQLite keeps all raw fact tables, while Cloudflare D1 (`app/migrations/0003_rollups.sql`) stores only `projects`, summarized `sessions`, and `WITHOUT ROWID` daily rollups (`session_days`, `daily_stats`, `daily_model_stats`, `daily_tool_stats`) plus `sync_meta` (`data_version`, `last_event_ms`) to stay comfortably inside the Cloudflare Free tier.
 - **100% invisible to the LLM:** Registers zero tools, injects zero prompt text, and writes zero messages into conversation history.
 - **Metadata only:** Never stores raw prompt text, model replies, tool arguments, or file contents.
 - **Offline-safe & crash-resilient:** All agents write locally first into one shared SQLite DB with a shared `machine_id`, recover dead-PID runs, and sync batches to `/api/ingest` in background processes.
@@ -31,8 +31,8 @@ flowchart LR
 
     CORE -->|"WAL + busy_timeout"| DB[("telemetry.sqlite\nShared Local Fact Tables")]
     DB -->|"Predefined SQL"| CMD["/telemetry & agent-telemetry stats"]
-    DB -.->|"FK-ordered HTTPS batch sync\n(Bearer INGEST_TOKEN)"| WORKER["Cloudflare Worker\nPOST /api/ingest & GET /api/stats/*"]
-    WORKER --> D1[("Cloudflare D1\nManaged SQLite")]
+    DB -.->|"Dirty v2 rollup sync\n(Bearer INGEST_TOKEN + backoff)"| WORKER["Cloudflare Worker\nPOST /api/ingest & GET /api/stats/*"]
+    WORKER --> D1[("Cloudflare D1\nDaily Rollups + Sessions")]
     WORKER --> UI["Workers Static Assets\nMulti-Agent Dashboard"]
 ```
 
@@ -62,10 +62,29 @@ flowchart LR
 | `agent_run_daily_slices` | Fact | Midnight-split active milliseconds (`(run_id, local_date)` PK) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
 | `telemetry_events` | Catch-all | Generic events (compactions, provider HTTP `>=400` errors, future metrics) | `INSERT OR IGNORE` by `id` |
 
-Local-only SQLite tables (never synced to D1): `schema_migrations`, `sync_state`, `hook_state`, `importer_cursors`.
+Local-only SQLite tables (never synced to D1): `schema_migrations`, `sync_state` (legacy), `sync_dirty`, `sync_runtime`, `hook_state`, `importer_cursors`.
 
 ---
 
-## FK-Safe Sync Ordering
+## Cloudflare D1 Rollup Schema (v3)
 
-`TelemetryDb.getPendingSyncBatch(limitPerTable)` drains parent tables (`projects`, then `sessions`, then `agent_runs`) fully whenever a table hits `limitPerTable` before sending child table rows (`agent_run_daily_slices`, `prompts`, `llm_calls`, `tool_calls`, `telemetry_events`). This prevents D1 foreign-key errors during large backfills and multi-agent imports.
+Cloudflare D1 drops raw fact tables (`prompts`, `llm_calls`, `tool_calls`, `agent_runs`, `agent_run_daily_slices`, `telemetry_events`) and keeps compact `WITHOUT ROWID` tables with zero secondary indexes on the rollups:
+
+| Table | Primary Key | Purpose |
+|---|---|---|
+| `projects` | `id` | Project metadata per machine |
+| `sessions` | `id` | Session metadata + precomputed `prompts_count`, `llm_calls_count`, `total_tokens`, `cost_total`, `active_ms`, `first_local_date`, `last_local_date` (indexed on `started_at_ms DESC` and `(agent, started_at_ms DESC)`) |
+| `session_days` | `(local_date, session_id)` | Active session presence per day + `has_prompts` for exact `COUNT(DISTINCT session_id)` and date-filtered session lists |
+| `daily_stats` | `(local_date, machine_id, project_id, agent)` | Daily KPI totals & timeseries |
+| `daily_model_stats` | `(local_date, machine_id, project_id, agent, provider, model_id, thinking_level)` | Daily model & thinking-level rollups |
+| `daily_tool_stats` | `(local_date, machine_id, project_id, agent, tool_name)` | Daily tool counts, leaf/nested counts, errors, blocked, and `duration_ms_sum` / `duration_count` |
+| `sync_meta` | `key` | Tracks `data_version` (cache busting key) and `last_event_ms` |
+
+---
+
+## Dirty-Entity Sync & Versioned Dashboard Caching
+
+- **Exact dirty tracking (`sync_dirty`):** Every local mutation marks only the affected `project`, `session`, or `day` entity dirty with a monotonically incrementing `dirty_ver`. Concurrent mutations during an in-flight sync survive `DELETE ... WHERE dirty_ver <= ?`.
+- **FK-safe staging:** `TelemetryDb.getPendingSyncBatch(limit)` drains all dirty `projects`, then all dirty `sessions`, before sending dirty `day` rollup buckets (payload `version: 2`, with `clear_days` when replacing deleted/moved keys).
+- **Exponential backoff (`sync_runtime`):** Background syncs respect `next_retry_at_ms` and HTTP `Retry-After` headers (e.g. `429` on D1 daily limits). Clients refuse to clear `sync_dirty` unless the Worker returns `{ ok: true, version: 2 }`.
+- **Versioned caching:** `GET /api/stats/dashboard` consolidates summary, agents, projects, models, and tools into one request (lazy-loading `/api/stats/sessions` only when the Sessions tab is active). All `/api/stats/*` routes cache responses in Cloudflare Cache API keyed by `sync_meta.data_version`.

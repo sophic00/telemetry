@@ -4,11 +4,11 @@ Local-first usage tracking for **Pi**, **Claude Code**, **Antigravity**, and **O
 
 ## Repo Layout
 
-- `core/` — Shared zero-dependency library (`node:sqlite` WAL DB, v2 schema & migrations, config resolution, Git project grouping, midnight run splitting, model normalization, JSONL reader, D1 syncer, and local query helpers).
-- `extension/` — Pi extension (`~/.pi/agent/extensions/telemetry` symlink, `/telemetry` command, background Cloudflare sync) consuming `core/`.
-- `cli/` — `agent-telemetry` CLI (`hook`, `import`, `sync`, `stats`, `install`) powering Claude Code, Antigravity, and OpenCode.
+- `core/` — Shared zero-dependency library (`node:sqlite` WAL DB, v3 schema & dirty-entity rollup syncer, config resolution, Git project grouping, midnight run splitting, model normalization, JSONL reader, and local query helpers).
+- `extension/` — Pi extension (`~/.pi/agent/extensions/telemetry` symlink, `/telemetry` command, background Cloudflare rollup sync) consuming `core/`.
+- `cli/` — `agent-telemetry` CLI (`hook`, `import`, `reprice`, `sync`, `stats`, `install`) powering Claude Code, Antigravity, and OpenCode.
 - `adapters/` — Static plugin/hook definitions for Antigravity (`plugin.json`, `hooks.json`), OpenCode (`telemetry.js`), and Claude Code (`hooks.example.json`).
-- `app/` — Cloudflare Worker (`POST /api/ingest`, `GET /api/stats/*`), D1 migrations (`0001_initial.sql`, `0002_add_agent.sql`), and static web dashboard (`app/public/`).
+- `app/` — Cloudflare Worker (`POST /api/ingest` v2 rollups, `GET /api/stats/dashboard` + cached `/api/stats/*`), D1 migrations (`0001_initial.sql`, `0002_add_agent.sql`, `0003_rollups.sql`), and static web dashboard (`app/public/`).
 
 ## Quick Setup
 
@@ -82,16 +82,15 @@ npm run dev
 
 Open `http://127.0.0.1:8787` to view the dashboard.
 
-### Upgrading Production D1 for Multi-Agent Support
+### Upgrading Production D1 to Rollups (v3)
 
-Apply the migration before syncing multi-agent rows:
+Apply the migration and deploy the Worker before running a full rollup resync:
 
 ```bash
 cd app
 npm run db:migrate:remote
 npm run deploy
-agent-telemetry import all
-agent-telemetry sync --resync-sessions
+agent-telemetry sync --resync-all
 ```
 
 ## Tests
