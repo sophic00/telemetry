@@ -45,6 +45,11 @@
             <button type="button" class="seg-btn" data-range="all">All</button>
           </div>
 
+          <label class="sr-only" for="agent-filter">Agent filter</label>
+          <select id="agent-filter" class="select-input">
+            <option value="all">All agents</option>
+          </select>
+
           <label class="sr-only" for="project-filter">Project filter</label>
           <select id="project-filter" class="select-input">
             <option value="all">All projects</option>
@@ -154,6 +159,31 @@
           <div id="chart-container" class="chart-container"></div>
         </section>
 
+        <section id="agents-panel" class="panel table-panel" aria-label="Agents" hidden>
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Agents</h2>
+              <p class="panel-note">Usage broken down across Pi, Claude Code, Antigravity, and OpenCode</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th class="num">Sess</th>
+                  <th class="num">Prompts</th>
+                  <th class="num">Tokens</th>
+                  <th class="num">Tools</th>
+                  <th class="num">Hours</th>
+                  <th class="num">Cost</th>
+                </tr>
+              </thead>
+              <tbody id="agents-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
         <div class="two-col">
           <section class="panel table-panel" aria-label="Models">
             <div class="panel-header">
@@ -236,7 +266,7 @@
               <thead>
                 <tr>
                   <th>Project / Session</th>
-                  <th>Mode</th>
+                  <th>Agent / Mode</th>
                   <th class="num">Prompts</th>
                   <th class="num">Tokens</th>
                   <th class="num">Hours</th>

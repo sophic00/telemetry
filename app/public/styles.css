@@ -437,6 +437,38 @@ tr:last-child td {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink);
+  white-space: nowrap;
+}
+
+.badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.badge-agent-pi {
+  border-color: var(--accent-cobalt);
+  color: var(--accent-cobalt);
+  background: color-mix(in srgb, var(--accent-cobalt) 10%, transparent);
+}
+
+.badge-agent-claude-code {
+  border-color: var(--accent-amber);
+  color: var(--accent-amber);
+  background: color-mix(in srgb, var(--accent-amber) 10%, transparent);
+}
+
+.badge-agent-antigravity {
+  border-color: var(--accent-pine);
+  color: var(--accent-pine);
+  background: color-mix(in srgb, var(--accent-pine) 10%, transparent);
+}
+
+.badge-agent-opencode {
+  border-color: var(--ink-muted);
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink-muted) 14%, transparent);
 }
 
 .badge-warn {

@@ -1,15 +1,37 @@
 const state = {
   range: "30d",
+  agent: "all",
   project: "all",
   metric: "costTotal",
   tab: "tools",
   token: sessionStorage.getItem("telemetry_dashboard_token") || "",
   summary: null,
+  agents: [],
   projects: [],
   models: [],
   tools: { rows: [], totals: { totalCalls: 0, leafCalls: 0, nestedCalls: 0, errors: 0, blocked: 0 } },
   sessions: [],
 };
+
+const AGENT_LABELS = {
+  pi: "Pi",
+  "claude-code": "Claude Code",
+  antigravity: "Antigravity",
+  opencode: "OpenCode",
+};
+
+function fmtAgentName(raw) {
+  const key = String(raw || "pi").toLowerCase();
+  return AGENT_LABELS[key] || key;
+}
+
+function agentBadgeClass(raw) {
+  const key = String(raw || "pi").toLowerCase();
+  if (key === "pi" || key === "claude-code" || key === "antigravity" || key === "opencode") {
+    return `badge badge-agent-${key}`;
+  }
+  return "badge";
+}
 
 const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
@@ -117,6 +139,9 @@ function queryString() {
   if (state.range !== "all") {
     params.set("endDate", localToday());
   }
+  if (state.agent && state.agent !== "all") {
+    params.set("agent", state.agent);
+  }
   if (state.project && state.project !== "all") {
     params.set("project", state.project);
   }
@@ -139,6 +164,15 @@ function renderSummary() {
   document.getElementById("kpi-ui-wait").textContent = `${fmtHours(t.uiWaitMs)} UI wait excluded`;
   document.getElementById("kpi-tools").textContent = fmtInt(t.toolLeafCalls);
   document.getElementById("kpi-tool-errors").textContent = `${fmtPct(t.toolErrorRate)} error rate (${fmtInt(t.toolCalls)} raw)`;
+
+  const agentSelect = document.getElementById("agent-filter");
+  const currentAgent = state.agent;
+  const availableAgents = s.availableAgents || [];
+  const agentOptions = ['<option value="all">All agents</option>'].concat(
+    availableAgents.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(fmtAgentName(name))}</option>`),
+  );
+  agentSelect.innerHTML = agentOptions.join("");
+  agentSelect.value = availableAgents.includes(currentAgent) ? currentAgent : "all";
 
   const select = document.getElementById("project-filter");
   const current = state.project;
@@ -270,6 +304,35 @@ function renderModels() {
     .join("");
 }
 
+function renderAgents() {
+  const panel = document.getElementById("agents-panel");
+  const tbody = document.getElementById("agents-tbody");
+  if (!state.agents.length) {
+    panel.hidden = true;
+    tbody.innerHTML = "";
+    return;
+  }
+
+  panel.hidden = false;
+  tbody.innerHTML = state.agents
+    .map(
+      (a) => `
+      <tr>
+        <td class="primary-cell">
+          <span class="${agentBadgeClass(a.agent)}">${escapeHtml(fmtAgentName(a.agent))}</span>
+        </td>
+        <td class="num">${fmtInt(a.sessions)}</td>
+        <td class="num">${fmtInt(a.prompts)}</td>
+        <td class="num">${fmtTokens(a.totalTokens)}</td>
+        <td class="num">${fmtInt(a.toolCalls)}</td>
+        <td class="num">${fmtHours(a.activeMs)}</td>
+        <td class="num">${fmtCost(a.costTotal)}</td>
+      </tr>
+    `,
+    )
+    .join("");
+}
+
 function renderProjects() {
   const tbody = document.getElementById("projects-tbody");
   if (!state.projects.length) {
@@ -352,8 +415,11 @@ function renderToolsAndSessions() {
             <span class="sub-line">${escapeHtml(subLabel)}</span>
           </td>
           <td>
-            <span class="badge">${escapeHtml(s.mode)}</span>
-            ${s.isSubagent ? '<span class="badge">subagent</span>' : ""}
+            <div class="badge-group">
+              <span class="${agentBadgeClass(s.agent)}">${escapeHtml(fmtAgentName(s.agent))}</span>
+              <span class="badge">${escapeHtml(s.mode)}</span>
+              ${s.isSubagent ? '<span class="badge">subagent</span>' : ""}
+            </div>
           </td>
           <td class="num">${fmtInt(s.prompts)}</td>
           <td class="num">${fmtTokens(s.totalTokens)}</td>
@@ -373,8 +439,9 @@ async function loadAll() {
 
   const qs = queryString();
   try {
-    const [summary, projectsRes, modelsRes, toolsRes, sessionsRes] = await Promise.all([
+    const [summary, agentsRes, projectsRes, modelsRes, toolsRes, sessionsRes] = await Promise.all([
       apiGet(`/api/stats/summary?${qs}`),
+      apiGet(`/api/stats/agents?${qs}`),
       apiGet(`/api/stats/projects?${qs}`),
       apiGet(`/api/stats/models?${qs}`),
       apiGet(`/api/stats/tools?${qs}`),
@@ -383,6 +450,7 @@ async function loadAll() {
 
     authBanner.hidden = true;
     state.summary = summary;
+    state.agents = agentsRes.agents || [];
     state.projects = projectsRes.projects || [];
     state.models = modelsRes.models || [];
     state.tools = toolsRes;
@@ -390,6 +458,7 @@ async function loadAll() {
 
     renderSummary();
     renderChart();
+    renderAgents();
     renderModels();
     renderProjects();
     renderToolsAndSessions();
@@ -430,6 +499,11 @@ document.querySelectorAll("[data-tab]").forEach((btn) => {
     });
     renderToolsAndSessions();
   });
+});
+
+document.getElementById("agent-filter").addEventListener("change", (e) => {
+  state.agent = e.target.value || "all";
+  void loadAll();
 });
 
 document.getElementById("project-filter").addEventListener("change", (e) => {
