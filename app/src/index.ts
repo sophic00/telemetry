@@ -1,6 +1,14 @@
 import { checkDashboardAccess, requireBearerToken } from "./auth.ts";
 import { handleIngest } from "./ingest.ts";
-import { getModels, getProjects, getSessions, getSummary, getTools, parseStatsFilter } from "./stats.ts";
+import {
+  getAgents,
+  getModels,
+  getProjects,
+  getSessions,
+  getSummary,
+  getTools,
+  parseStatsFilter,
+} from "./stats.ts";
 
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
@@ -45,6 +53,9 @@ export default {
 
         if (pathname === "/api/stats/summary") {
           return Response.json(await getSummary(env.DB, filter));
+        }
+        if (pathname === "/api/stats/agents") {
+          return Response.json({ filter, agents: await getAgents(env.DB, filter) });
         }
         if (pathname === "/api/stats/projects") {
           return Response.json({ filter, projects: await getProjects(env.DB, filter) });

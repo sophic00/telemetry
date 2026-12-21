@@ -130,16 +130,19 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
 
     for (const s of sessions) {
       if (!isRecord(s)) throw new ValidationError("Invalid session row");
+      const rawAgent = asOptStr(s.agent);
+      const agent = rawAgent && rawAgent.trim().length > 0 ? rawAgent.trim() : "pi";
       statements.push(
         db
           .prepare(
             `INSERT INTO sessions (
-               id, machine_id, project_id, mode, git_branch, session_name,
+               id, machine_id, project_id, agent, mode, git_branch, session_name,
                is_subagent, parent_session_id, is_ephemeral,
                started_at_ms, ended_at_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
+               agent = excluded.agent,
                mode = excluded.mode,
                git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
                session_name = COALESCE(excluded.session_name, sessions.session_name),
@@ -154,6 +157,7 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
             asStr(s.id, "sessions.id"),
             asStr(s.machine_id, "sessions.machine_id"),
             asStr(s.project_id, "sessions.project_id"),
+            agent,
             asStr(s.mode, "sessions.mode"),
             asOptStr(s.git_branch),
             asOptStr(s.session_name),
@@ -257,14 +261,22 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
       statements.push(
         db
           .prepare(
-            `INSERT OR IGNORE INTO llm_calls (
+            `INSERT INTO llm_calls (
                id, machine_id, session_id, local_date, source, provider, model_id,
                selected_model, thinking_level, stop_reason,
                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                reasoning_tokens, total_tokens,
                cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total,
                cost_from_provider, duration_ms, deduped, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               cost_input = excluded.cost_input,
+               cost_output = excluded.cost_output,
+               cost_cache_read = excluded.cost_cache_read,
+               cost_cache_write = excluded.cost_cache_write,
+               cost_total = excluded.cost_total,
+               cost_from_provider = excluded.cost_from_provider
+             WHERE llm_calls.cost_total = 0 AND excluded.cost_total > 0`,
           )
           .bind(
             asStr(l.id, "llm_calls.id"),

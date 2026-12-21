@@ -5,6 +5,7 @@ export interface StatsFilter {
   startDate: string | null;
   endDate: string | null;
   project: string | null;
+  agent: string | null;
 }
 
 function toUtcDate(ms: number): string {
@@ -43,12 +44,14 @@ export function parseStatsFilter(url: URL, nowMs = Date.now()): StatsFilter {
   else if (range === "30d") startDate = addDays(endDate, -29);
 
   const rawProject = url.searchParams.get("project")?.trim() || null;
+  const rawAgent = url.searchParams.get("agent")?.trim() || null;
 
   return {
     range,
     startDate,
     endDate: range === "all" ? null : endDate,
     project: rawProject === "all" ? null : rawProject,
+    agent: rawAgent === "all" ? null : rawAgent,
   };
 }
 
@@ -67,6 +70,10 @@ function buildWhere(
     clauses.push("p.name = ?");
     params.push(filter.project);
   }
+  if (filter.agent) {
+    clauses.push("s.agent = ?");
+    params.push(filter.agent);
+  }
   return {
     sql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
     params,
@@ -81,7 +88,7 @@ export async function getSummary(db: D1Database, filter: StatsFilter) {
 
   const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
 
-  const [promptStats, llmStats, sliceStats, toolStats, lastSyncRow, dailyPrompts, dailyLlm, dailySlices, dailyTools, projectList] =
+  const [promptStats, llmStats, sliceStats, toolStats, lastSyncRow, dailyPrompts, dailyLlm, dailySlices, dailyTools, projectList, agentList] =
     await Promise.all([
       db
         .prepare(
@@ -216,6 +223,9 @@ export async function getSummary(db: D1Database, filter: StatsFilter) {
       db
         .prepare("SELECT DISTINCT name FROM projects ORDER BY name ASC")
         .all<{ name: string }>(),
+      db
+        .prepare("SELECT DISTINCT agent FROM sessions ORDER BY agent ASC")
+        .all<{ agent: string }>(),
     ]);
 
   const dayMap = new Map<
@@ -258,6 +268,7 @@ export async function getSummary(db: D1Database, filter: StatsFilter) {
   return {
     filter,
     availableProjects: projectList.results.map((r) => r.name),
+    availableAgents: agentList.results.map((r) => r.agent),
     totals: {
       prompts: promptStats?.prompts ?? 0,
       sessions: promptStats?.sessions ?? 0,
@@ -282,14 +293,156 @@ export async function getSummary(db: D1Database, filter: StatsFilter) {
   };
 }
 
+export async function getAgents(db: D1Database, filter: StatsFilter) {
+  const promptWhere = buildWhere(filter, "pr.local_date");
+  const llmWhere = buildWhere(filter, "l.local_date");
+  const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
+  const sliceWhere = buildWhere(filter, "sl.local_date");
+  const toolWhere = buildWhere(filter, "t.local_date");
+
+  const baseClauses: string[] = [];
+  const baseParams: unknown[] = [];
+  if (filter.project) {
+    baseClauses.push("p.name = ?");
+    baseParams.push(filter.project);
+  }
+  if (filter.agent) {
+    baseClauses.push("s.agent = ?");
+    baseParams.push(filter.agent);
+  }
+  const baseWhere = baseClauses.length > 0 ? `WHERE ${baseClauses.join(" AND ")}` : "";
+
+  const [baseRows, promptRows, llmRows, sliceRows, toolRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT s.agent AS agent, COUNT(DISTINCT s.id) AS sessions
+         FROM sessions s
+         JOIN projects p ON p.id = s.project_id
+         ${baseWhere}
+         GROUP BY s.agent`,
+      )
+      .bind(...baseParams)
+      .all<{ agent: string; sessions: number }>(),
+    db
+      .prepare(
+        `SELECT s.agent AS agent, COUNT(*) AS prompts
+         FROM prompts pr
+         JOIN sessions s ON s.id = pr.session_id
+         JOIN projects p ON p.id = s.project_id
+         ${promptWhere.sql}
+         GROUP BY s.agent`,
+      )
+      .bind(...promptWhere.params)
+      .all<{ agent: string; prompts: number }>(),
+    db
+      .prepare(
+        `SELECT
+           s.agent AS agent,
+           COUNT(*) AS llmCalls,
+           COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
+           COALESCE(SUM(l.cost_total), 0) AS costTotal
+         FROM llm_calls l
+         JOIN sessions s ON s.id = l.session_id
+         JOIN projects p ON p.id = s.project_id
+         ${llmAndPrefix}
+         GROUP BY s.agent`,
+      )
+      .bind(...llmWhere.params)
+      .all<{ agent: string; llmCalls: number; totalTokens: number; costTotal: number }>(),
+    db
+      .prepare(
+        `SELECT s.agent AS agent, COALESCE(SUM(sl.active_ms), 0) AS activeMs
+         FROM agent_run_daily_slices sl
+         JOIN sessions s ON s.id = sl.session_id
+         JOIN projects p ON p.id = s.project_id
+         ${sliceWhere.sql}
+         GROUP BY s.agent`,
+      )
+      .bind(...sliceWhere.params)
+      .all<{ agent: string; activeMs: number }>(),
+    db
+      .prepare(
+        `SELECT s.agent AS agent, COUNT(*) AS toolCalls
+         FROM tool_calls t
+         JOIN sessions s ON s.id = t.session_id
+         JOIN projects p ON p.id = s.project_id
+         ${toolWhere.sql}
+         GROUP BY s.agent`,
+      )
+      .bind(...toolWhere.params)
+      .all<{ agent: string; toolCalls: number }>(),
+  ]);
+
+  const map = new Map<
+    string,
+    {
+      agent: string;
+      sessions: number;
+      prompts: number;
+      llmCalls: number;
+      totalTokens: number;
+      costTotal: number;
+      activeMs: number;
+      toolCalls: number;
+    }
+  >();
+
+  for (const r of baseRows.results) {
+    map.set(r.agent, {
+      agent: r.agent,
+      sessions: r.sessions,
+      prompts: 0,
+      llmCalls: 0,
+      totalTokens: 0,
+      costTotal: 0,
+      activeMs: 0,
+      toolCalls: 0,
+    });
+  }
+  for (const r of promptRows.results) {
+    const item = map.get(r.agent);
+    if (item) item.prompts = r.prompts;
+  }
+  for (const r of llmRows.results) {
+    const item = map.get(r.agent);
+    if (item) {
+      item.llmCalls = r.llmCalls;
+      item.totalTokens = r.totalTokens;
+      item.costTotal = r.costTotal;
+    }
+  }
+  for (const r of sliceRows.results) {
+    const item = map.get(r.agent);
+    if (item) item.activeMs = r.activeMs;
+  }
+  for (const r of toolRows.results) {
+    const item = map.get(r.agent);
+    if (item) item.toolCalls = r.toolCalls;
+  }
+
+  return Array.from(map.values()).sort(
+    (a, b) => b.costTotal - a.costTotal || b.activeMs - a.activeMs || a.agent.localeCompare(b.agent),
+  );
+}
+
 export async function getProjects(db: D1Database, filter: StatsFilter) {
   const promptWhere = buildWhere(filter, "pr.local_date");
   const llmWhere = buildWhere(filter, "l.local_date");
   const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
   const sliceWhere = buildWhere(filter, "sl.local_date");
 
-  const projClause = filter.project ? "WHERE p.name = ?" : "";
-  const projParams = filter.project ? [filter.project] : [];
+  const projClauses: string[] = [];
+  const projParams: unknown[] = [];
+  if (filter.project) {
+    projClauses.push("p.name = ?");
+    projParams.push(filter.project);
+  }
+  if (filter.agent) {
+    projClauses.push("s.agent = ?");
+    projParams.push(filter.agent);
+  }
+  const projClause = projClauses.length > 0 ? `WHERE ${projClauses.join(" AND ")}` : "";
+  const joinType = filter.agent ? "INNER JOIN" : "LEFT JOIN";
 
   const [baseRows, promptRows, llmRows, sliceRows] = await Promise.all([
     db
@@ -299,7 +452,7 @@ export async function getProjects(db: D1Database, filter: StatsFilter) {
            COUNT(DISTINCT p.machine_id) AS machineCount,
            COUNT(DISTINCT s.id) AS sessions
          FROM projects p
-         LEFT JOIN sessions s ON s.project_id = p.id
+         ${joinType} sessions s ON s.project_id = p.id
          ${projClause}
          GROUP BY p.name`,
       )
@@ -524,6 +677,10 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
     clauses.push("p.name = ?");
     params.push(filter.project);
   }
+  if (filter.agent) {
+    clauses.push("s.agent = ?");
+    params.push(filter.agent);
+  }
   if (filter.startDate && filter.endDate) {
     clauses.push(
       `(EXISTS (SELECT 1 FROM prompts pr WHERE pr.session_id = s.id AND pr.local_date >= ? AND pr.local_date <= ?)
@@ -546,6 +703,7 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
       `SELECT
          s.id AS id,
          p.name AS projectName,
+         s.agent AS agent,
          s.mode AS mode,
          s.git_branch AS gitBranch,
          s.session_name AS sessionName,
@@ -566,6 +724,7 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
     .all<{
       id: string;
       projectName: string;
+      agent: string;
       mode: string;
       gitBranch: string | null;
       sessionName: string | null;

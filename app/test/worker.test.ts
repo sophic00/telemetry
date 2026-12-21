@@ -278,5 +278,207 @@ describe("Telemetry Worker & D1", () => {
     const sessionsBody = (await sessionsRes.json()) as any;
     expect(sessionsBody.sessions[0].sessionName).toBe("Initial build");
     expect(sessionsBody.sessions[0].endedAtMs).toBe(now);
+    expect(sessionsBody.sessions[0].agent).toBe("pi");
+
+    // Ingest sessions from claude-code, antigravity, and opencode (and verify backward compat without `agent`).
+    const multiAgentRes = await SELF.fetch("https://example.com/api/ingest", {
+      method: "POST",
+      headers: AUTH_HEADERS,
+      body: JSON.stringify({
+        projects: [
+          {
+            id: "proj-beta",
+            machine_id: "m1",
+            name: "beta",
+            root_path: "/home/u/work/beta",
+            repo_remote: null,
+            created_at_ms: now - 10_000,
+            updated_at_ms: now - 1_000,
+          },
+        ],
+        sessions: [
+          {
+            id: "cc:s1",
+            machine_id: "m1",
+            project_id: "proj-beta",
+            agent: "claude-code",
+            mode: "cli",
+            git_branch: "main",
+            session_name: "CC work",
+            is_subagent: 0,
+            parent_session_id: null,
+            is_ephemeral: 0,
+            started_at_ms: now - 8_000,
+            ended_at_ms: now - 1_000,
+            updated_at_ms: now - 1_000,
+          },
+          {
+            id: "ag:s1",
+            machine_id: "m1",
+            project_id: "proj-alpha",
+            agent: "antigravity",
+            mode: "antigravity",
+            git_branch: "main",
+            session_name: "AG work",
+            is_subagent: 0,
+            parent_session_id: null,
+            is_ephemeral: 0,
+            started_at_ms: now - 7_000,
+            ended_at_ms: now - 1_000,
+            updated_at_ms: now - 1_000,
+          },
+          {
+            id: "oc:s1",
+            machine_id: "m1",
+            project_id: "proj-alpha",
+            agent: "opencode",
+            mode: "build",
+            git_branch: "main",
+            session_name: "OC work",
+            is_subagent: 0,
+            parent_session_id: null,
+            is_ephemeral: 0,
+            started_at_ms: now - 6_000,
+            ended_at_ms: now - 1_000,
+            updated_at_ms: now - 1_000,
+          },
+        ],
+        prompts: [
+          {
+            id: "cc:p1",
+            machine_id: "m1",
+            session_id: "cc:s1",
+            local_date: today,
+            source: "claude",
+            delivery_mode: "normal",
+            char_count: 20,
+            image_count: 0,
+            created_at_ms: now - 7_000,
+          },
+        ],
+        llm_calls: [
+          {
+            id: "cc:l1",
+            machine_id: "m1",
+            session_id: "cc:s1",
+            local_date: today,
+            source: "assistant",
+            provider: "anthropic",
+            model_id: "claude-opus-5-5",
+            thinking_level: "high",
+            stop_reason: "end_turn",
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 100,
+            total_tokens: 1500,
+            cost_total: 0.12,
+            cost_from_provider: 1,
+            deduped: 0,
+            created_at_ms: now - 6_000,
+          },
+        ],
+        tool_calls: [
+          {
+            id: "cc:s1:t1",
+            machine_id: "m1",
+            session_id: "cc:s1",
+            local_date: today,
+            tool_call_id: "t1",
+            parent_tool_call_id: null,
+            tool_name: "Bash",
+            duration_ms: 120,
+            is_error: 0,
+            blocked: 0,
+            created_at_ms: now - 5_500,
+          },
+        ],
+      }),
+    });
+    expect(multiAgentRes.status).toBe(200);
+
+    const agentsRes = await SELF.fetch("https://example.com/api/stats/agents?range=today");
+    expect(agentsRes.status).toBe(200);
+    const agentsBody = (await agentsRes.json()) as any;
+    expect(agentsBody.agents.map((a: any) => a.agent).sort()).toEqual([
+      "antigravity",
+      "claude-code",
+      "opencode",
+      "pi",
+    ]);
+
+    const ccSummary = (await (
+      await SELF.fetch("https://example.com/api/stats/summary?range=today&agent=claude-code")
+    ).json()) as any;
+    expect(ccSummary.availableAgents.sort()).toEqual(["antigravity", "claude-code", "opencode", "pi"]);
+    expect(ccSummary.totals.prompts).toBe(1);
+    expect(ccSummary.totals.totalTokens).toBe(1500);
+    expect(ccSummary.totals.toolCalls).toBe(1);
+
+    const ccProjects = (await (
+      await SELF.fetch("https://example.com/api/stats/projects?range=today&agent=claude-code")
+    ).json()) as any;
+    expect(ccProjects.projects.map((p: any) => p.name)).toEqual(["beta"]);
+
+    const ccModels = (await (
+      await SELF.fetch("https://example.com/api/stats/models?range=today&agent=claude-code")
+    ).json()) as any;
+    expect(ccModels.models.map((m: any) => m.modelId)).toEqual(["claude-opus-5-5"]);
+
+    const ccTools = (await (
+      await SELF.fetch("https://example.com/api/stats/tools?range=today&agent=claude-code")
+    ).json()) as any;
+    expect(ccTools.rows.map((r: any) => r.toolName)).toEqual(["Bash"]);
+
+    const ccSessions = (await (
+      await SELF.fetch("https://example.com/api/stats/sessions?range=today&agent=claude-code")
+    ).json()) as any;
+    expect(ccSessions.sessions.length).toBe(1);
+    expect(ccSessions.sessions[0].id).toBe("cc:s1");
+
+    // Re-ingesting an llm_call with cost_total = 0 updates it when incoming cost_total > 0,
+    // without overwriting an already-priced row.
+    const zeroCall = {
+      id: "ag:l-zero",
+      machine_id: "m1",
+      session_id: "ag:s1",
+      local_date: today,
+      source: "assistant",
+      provider: "google",
+      model_id: "gemini-4-neon",
+      input_tokens: 1000,
+      output_tokens: 100,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      total_tokens: 1100,
+      cost_total: 0,
+      cost_from_provider: 0,
+      deduped: 0,
+      created_at_ms: now - 5_000,
+    };
+    expect(
+      (await SELF.fetch("https://example.com/api/ingest", { method: "POST", headers: AUTH_HEADERS, body: JSON.stringify({ llm_calls: [zeroCall] }) })).status,
+    ).toBe(200);
+    expect(
+      (await SELF.fetch("https://example.com/api/ingest", {
+        method: "POST",
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({ llm_calls: [{ ...zeroCall, cost_input: 0.003, cost_output: 0.0015, cost_total: 0.0045 }] }),
+      })).status,
+    ).toBe(200);
+    expect(
+      (await SELF.fetch("https://example.com/api/ingest", {
+        method: "POST",
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({ llm_calls: [{ ...zeroCall, cost_total: 99.99, cost_from_provider: 1 }] }),
+      })).status,
+    ).toBe(200);
+
+    const agSummary = (await (
+      await SELF.fetch("https://example.com/api/stats/summary?range=today&agent=antigravity")
+    ).json()) as any;
+    expect(agSummary.totals.costTotal).toBeCloseTo(0.0045, 6);
   });
 });
