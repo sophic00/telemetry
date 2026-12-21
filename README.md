@@ -1,31 +1,53 @@
-# Pi Telemetry
+# Agent Telemetry
 
-Local-first usage tracking for the [Pi coding agent](https://pi.dev) with automatic sync to **Cloudflare D1** (managed SQLite) and a **Cloudflare Workers** stats dashboard.
+Local-first usage tracking for **Pi**, **Claude Code**, **Antigravity**, and **OpenCode**, with automatic sync to **Cloudflare D1** (managed SQLite) and a **Cloudflare Workers** stats dashboard.
 
 ## Repo Layout
 
-- `extension/` — Zero-dependency Pi extension (`node:sqlite` in WAL mode, `/telemetry` command, background Cloudflare sync).
-- `app/` — Cloudflare Worker (`POST /api/ingest`, `GET /api/stats/*`), D1 migrations (`app/migrations/0001_initial.sql`), and static web dashboard (`app/public/`).
+- `core/` — Shared zero-dependency library (`node:sqlite` WAL DB, v2 schema & migrations, config resolution, Git project grouping, midnight run splitting, model normalization, JSONL reader, D1 syncer, and local query helpers).
+- `extension/` — Pi extension (`~/.pi/agent/extensions/telemetry` symlink, `/telemetry` command, background Cloudflare sync) consuming `core/`.
+- `cli/` — `agent-telemetry` CLI (`hook`, `import`, `sync`, `stats`, `install`) powering Claude Code, Antigravity, and OpenCode.
+- `adapters/` — Static plugin/hook definitions for Antigravity (`plugin.json`, `hooks.json`), OpenCode (`telemetry.js`), and Claude Code (`hooks.example.json`).
+- `app/` — Cloudflare Worker (`POST /api/ingest`, `GET /api/stats/*`), D1 migrations (`0001_initial.sql`, `0002_add_agent.sql`), and static web dashboard (`app/public/`).
 
-## Pi Extension Setup
+## Quick Setup
 
-Symlink `extension/` into Pi's extensions directory (already linked at `~/.pi/agent/extensions/telemetry`):
+### 1. Pi
+
+Symlink `extension/` into Pi's extensions directory:
 
 ```bash
 ln -s /home/vaibhav/work/telemetry/extension ~/.pi/agent/extensions/telemetry
 ```
 
-### Slash Commands inside Pi
+Inside Pi: `/telemetry [today|week|month|agents|projects|models|tools|status|sync]`.
 
-- `/telemetry` or `/telemetry today` — Today's prompts, tokens, cache hit %, cost, active agent hours, and tool calls.
-- `/telemetry week` / `/telemetry month` — Trailing 7-day or 30-day rollups.
-- `/telemetry projects` — Breakdown by Git repository / project.
-- `/telemetry models` — Breakdown by physical `(provider, model_id)` across all thinking levels.
-- `/telemetry tools` — Per-tool leaf calls, nested `codemode` calls, error rate, blocked calls, and average duration.
-- `/telemetry status` — Local SQLite path, row counts, and Cloudflare sync watermark/pending rows.
-- `/telemetry sync` — Manually push pending local rows to Cloudflare D1.
+### 2. Claude Code, Antigravity, and OpenCode
 
-### Configuration (`~/.pi/agent/telemetry.json`)
+Run the idempotent installer to wire up `~/.local/bin/agent-telemetry`, Claude Code hooks in `~/.claude/settings.json`, the Antigravity plugin symlink (`~/.gemini/config/plugins/telemetry`), and the OpenCode v2 plugin (`~/.config/opencode/plugins/telemetry.js`):
+
+```bash
+/home/vaibhav/work/telemetry/cli/bin/agent-telemetry install --all
+```
+
+Common CLI commands:
+
+```bash
+agent-telemetry stats today
+agent-telemetry stats agents
+agent-telemetry import all --dry-run
+agent-telemetry import all --sync
+agent-telemetry reprice --dry-run
+agent-telemetry reprice --sync
+agent-telemetry sync --resync-sessions
+```
+
+### Configuration
+
+Config lookup order:
+1. `AGENT_TELEMETRY_CONFIG`
+2. `~/.config/agent-telemetry/config.json` (if present)
+3. `~/.pi/agent/telemetry.json` (respecting `PI_CODING_AGENT_DIR`)
 
 ```json
 {
@@ -36,15 +58,17 @@ ln -s /home/vaibhav/work/telemetry/extension ~/.pi/agent/extensions/telemetry
 }
 ```
 
-Environment variable overrides (take precedence over `telemetry.json`):
-- `PI_TELEMETRY_ENABLED` (`true`/`false`)
-- `PI_TELEMETRY_DB` (custom SQLite file path)
-- `PI_TELEMETRY_SYNC_URL`
-- `PI_TELEMETRY_SYNC_TOKEN`
-- `PI_TELEMETRY_SYNC_ENABLED` (`true`/`false`)
-- `PI_TELEMETRY_MACHINE_ID`
+All four agents share the same SQLite database and `machine_id` (existing `~/.pi/agent/telemetry.sqlite` is reused automatically when present; otherwise `~/.local/share/agent-telemetry/telemetry.sqlite`).
 
-## Cloudflare Worker + D1 Setup
+Environment variable overrides (`AGENT_TELEMETRY_*` take precedence over `PI_TELEMETRY_*`):
+- `AGENT_TELEMETRY_ENABLED` / `PI_TELEMETRY_ENABLED`
+- `AGENT_TELEMETRY_DB` / `PI_TELEMETRY_DB`
+- `AGENT_TELEMETRY_SYNC_URL` / `PI_TELEMETRY_SYNC_URL`
+- `AGENT_TELEMETRY_SYNC_TOKEN` / `PI_TELEMETRY_SYNC_TOKEN`
+- `AGENT_TELEMETRY_SYNC_ENABLED` / `PI_TELEMETRY_SYNC_ENABLED`
+- `AGENT_TELEMETRY_MACHINE_ID` / `PI_TELEMETRY_MACHINE_ID`
+
+## Cloudflare Worker + D1
 
 ### Local Development
 
@@ -56,24 +80,25 @@ npm run db:migrate:local
 npm run dev
 ```
 
-Open `http://127.0.0.1:8787` to view the dashboard. To point your local Pi extension at `wrangler dev`, set `"syncUrl": "http://127.0.0.1:8787"` and `"syncToken": "dev-ingest-token"` in `~/.pi/agent/telemetry.json`.
+Open `http://127.0.0.1:8787` to view the dashboard.
 
-### Deploy to Cloudflare
+### Upgrading Production D1 for Multi-Agent Support
+
+Apply the migration before syncing multi-agent rows:
 
 ```bash
 cd app
-npx wrangler d1 create telemetry-db
-# Paste the output database_id into app/wrangler.jsonc under d1_databases[0].database_id
 npm run db:migrate:remote
-npx wrangler secret put INGEST_TOKEN
-# Optional: protect dashboard read endpoints (or front the Worker with Cloudflare Access)
-# npx wrangler secret put DASHBOARD_TOKEN
 npm run deploy
+agent-telemetry import all
+agent-telemetry sync --resync-sessions
 ```
 
 ## Tests
 
 ```bash
-cd extension && npm test
-cd ../app && npm test
+cd core && npm run typecheck
+cd ../extension && npm test
+cd ../cli && npm run typecheck && npm test
+cd ../app && npm run typecheck && npm test
 ```

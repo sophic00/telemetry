@@ -1,14 +1,14 @@
-# Pi Telemetry — Architecture
+# Agent Telemetry — Architecture
 
-A **local-first, LLM-invisible** Pi extension paired with a **Cloudflare Worker + D1 (SQLite)** ingest API and stats web dashboard.
+A **local-first, LLM-invisible** multi-agent telemetry system supporting **Pi**, **Claude Code**, **Antigravity**, and **OpenCode**, paired with a **Cloudflare Worker + D1 (SQLite)** ingest API and stats web dashboard.
 
 ## Design Principles
 
-- **Local-first SQLite inside Pi:** Uses Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`). Zero external runtime dependencies.
-- **Cloudflare D1 sync:** An identical SQLite schema runs in Cloudflare D1 (`app/migrations/0001_initial.sql`) using deterministic/UUID `TEXT` primary keys and `updated_at_ms` watermarks so multi-machine syncs and retries are idempotent.
+- **Shared zero-dependency core (`core/`):** Node's built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`), forward-only migrations (v1 -> v2 adds `sessions.agent`), FK-safe batched D1 sync, and Git repo root grouping.
+- **Cloudflare D1 sync:** Identical relational schema in Cloudflare D1 (`app/migrations/0001_initial.sql` + `0002_add_agent.sql`) using namespaced deterministic/UUID `TEXT` primary keys (`pi` raw IDs, `cc:*`, `ag:*`, `oc:*`) and `updated_at_ms` watermarks so multi-machine syncs and retries are idempotent.
 - **100% invisible to the LLM:** Registers zero tools, injects zero prompt text, and writes zero messages into conversation history.
 - **Metadata only:** Never stores raw prompt text, model replies, tool arguments, or file contents.
-- **Offline-safe & crash-resilient:** Runs write locally first, heartbeat every 20s, recover dead-PID runs on next startup, and sync batches to `/api/ingest` on `agent_settled`, `session_shutdown`, or `/telemetry sync`.
+- **Offline-safe & crash-resilient:** All agents write locally first into one shared SQLite DB with a shared `machine_id`, recover dead-PID runs, and sync batches to `/api/ingest` in background processes.
 
 ---
 
@@ -16,60 +16,45 @@ A **local-first, LLM-invisible** Pi extension paired with a **Cloudflare Worker 
 
 ```mermaid
 flowchart LR
-    subgraph Pi["Active Pi Processes (Parallel Safe)"]
-        T1["Terminal 1 (Project A)"]
-        T2["Terminal 2 (Project A)"]
-        SA["Subagent / Print (Project B)"]
+    subgraph Agents["Coding Agents (Same machine_id)"]
+        PI["Pi extension\n(in-process hooks)"]
+        CC["Claude Code\n(settings.json hooks + JSONL)"]
+        AG["Antigravity\n(plugin hooks + transcript + summaries DB)"]
+        OC["OpenCode v2\n(session.idle plugin + opencode.db ro)"]
     end
 
-    T1 -->|"WAL + busy_timeout"| DB[("~/.pi/agent/telemetry.sqlite\nLocal Raw Fact Tables")]
-    T2 -->|"WAL + busy_timeout"| DB
-    SA -->|"WAL + busy_timeout"| DB
+    PI --> CORE["core/\n(schema, db, project, time, model, sync)"]
+    CC --> CLI["cli/ (agent-telemetry)"]
+    AG --> CLI
+    OC --> CLI
+    CLI --> CORE
 
-    DB -->|"Predefined SQL"| CMD["/telemetry inside Pi\ntoday · week · month · projects · models · tools · status · sync"]
-    DB -.->|"Non-blocking HTTPS batch sync\n(Bearer INGEST_TOKEN)"| WORKER["Cloudflare Worker\nPOST /api/ingest & GET /api/stats/*"]
+    CORE -->|"WAL + busy_timeout"| DB[("telemetry.sqlite\nShared Local Fact Tables")]
+    DB -->|"Predefined SQL"| CMD["/telemetry & agent-telemetry stats"]
+    DB -.->|"FK-ordered HTTPS batch sync\n(Bearer INGEST_TOKEN)"| WORKER["Cloudflare Worker\nPOST /api/ingest & GET /api/stats/*"]
     WORKER --> D1[("Cloudflare D1\nManaged SQLite")]
-    WORKER --> UI["Workers Static Assets\nStats Dashboard"]
+    WORKER --> UI["Workers Static Assets\nMulti-Agent Dashboard"]
 ```
 
 ---
 
-## Run Lifecycle & Event Capture
+## Agent Adapter Mapping
 
-```mermaid
-flowchart LR
-    I["Input\n(filters /cmds & !bash)"] --> AS["agent_start\nStart run timer + 20s heartbeat"]
-    AS --> LOOP
-
-    subgraph LOOP["Turn Loop (Repeats)"]
-        U["message_end (user)\n+1 Prompt"] --> A["message_end (assistant)\n+Tokens, Cost, Model, Level"]
-        A --> TL["tool_execution_end\n+Tool Call (incl. nested codemode)"]
-    end
-
-    LOOP -.->|"ui_prompt_start / end"| PAUSE["Pause timer while\nwaiting on human dialog"]
-    LOOP -->|"All retries & follow-ups done"| SET["agent_settled\nStop timer · Split midnight · Sync D1"]
-```
+| Agent | Session Namespace | Live Capture | Historical / Token Source | Key Rules |
+|---|---|---|---|---|
+| **Pi** | raw UUID | In-process `pi.on(...)` | `extension/src/backfill.ts` | `output` already includes `reasoning`; deduplicates parent `usage_entry:subagent` rows when child `llm_calls` exist. |
+| **Claude Code** | `cc:<id>`, `cc:<parent>:sub:<agent>` | `~/.claude/settings.json` command hooks | `~/.claude/projects/*/*.jsonl` (+ `subagents/*.jsonl`) | Deduplicates streaming `assistant` lines by `requestId`; allocates `cost-state` deltas proportionally by weighted tokens; excludes `PermissionRequest` wait intervals from active hours. |
+| **Antigravity** | `ag:<conversationId>` | `~/.gemini/config/plugins/telemetry/hooks.json` | `transcript.jsonl` + read-only `conversation_summaries.db` | Strict protojson hook stdout (`{ decision: "allow" }` for `PreToolUse`/`Stop`, `{}` otherwise); strips effort suffix from model IDs (`gemini-4-neon-xhigh` -> `google / gemini-4-neon`, `xhigh`); skips transcript tools when live hook tools exist. |
+| **OpenCode** | `oc:<id>` | `~/.config/opencode/plugins/telemetry.js` (`session.idle`) | Read-only `~/.local/share/opencode/opencode.db` | Adds OpenCode's separate `tokens.reasoning` into `output_tokens` and `total_tokens`; tracks `time_updated` cursor incrementally. |
 
 ---
 
-## How Each Metric Works
-
-| Metric | Capture Point | Key Rules |
-|---|---|---|
-| **Prompts** | `message_end` (`role = "user"`) + `input` metadata | Counts normal, `steer`, and `followUp` prompts. Ignores `/commands`, `!bash`, retries, and compactions. |
-| **Tokens & Cost** | `message_end` (`assistant`), `session_compact`, `session_tree`, `toolResult.usage`, `usage` entries | Stores physical `model_id` (`responseModel ?? model`), `selected_model`, and `thinking_level` separately so model totals merge across all effort levels. Never double-counts `reasoning` (already inside `output`). Deduplicates parent `usage_entry:subagent` rows when child subagent `llm_calls` exist. |
-| **Tool Calls** | `tool_execution_end` (+ `tool_call` + `tool_execution_start`) | Always fires—even for blocked, aborted, or invalid calls. Tracks `parent_tool_call_id` so nested `codemode` leaf calls are counted without double-counting the outer `codemode` wrapper. |
-| **Agent Hours** | `agent_start` → `agent_settled` | Separate row per `(run_id, session_id)` so concurrent sessions sum (`1h + 1h = 2h`). Excludes `ui_prompt_start` → `ui_prompt_end` human dialog wait intervals. Splits across `00:00` local midnight and recovers crashed dead-PID runs from 20s heartbeats. |
-| **Future Metrics** | `telemetry_events` + `metadata_json` | Open catch-all table + forward-only `schema_migrations` + D1 SQL migrations. |
-
----
-
-## Shared SQLite / D1 Schema
+## Shared SQLite / D1 Schema (v2)
 
 | Table | Type | Purpose | Sync / Conflict Rule |
 |---|---|---|---|
 | `projects` | Dimension | Maps Git repo root (collapsing worktrees & subdirs) or `cwd` to clean project names | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
-| `sessions` | Dimension | Logical session (`mode`, `git_branch`, `is_subagent`, `parent_session_id`, `is_ephemeral`) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
+| `sessions` | Dimension | Logical session (`agent`, `mode`, `git_branch`, `is_subagent`, `parent_session_id`, `is_ephemeral`) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
 | `prompts` | Fact | One row per confirmed user prompt (`local_date`, `delivery_mode`, `char_count`) | `INSERT OR IGNORE` by `id` |
 | `llm_calls` | Fact | Tokens, cost, `provider`, `model_id`, `thinking_level`, `stop_reason`, `deduped` | `INSERT OR IGNORE` by `id` |
 | `tool_calls` | Fact | `tool_name`, `parent_tool_call_id`, `duration_ms`, `is_error`, `blocked` | `INSERT OR IGNORE` by `id` |
@@ -77,4 +62,10 @@ flowchart LR
 | `agent_run_daily_slices` | Fact | Midnight-split active milliseconds (`(run_id, local_date)` PK) | Upsert where `excluded.updated_at_ms >= updated_at_ms` |
 | `telemetry_events` | Catch-all | Generic events (compactions, provider HTTP `>=400` errors, future metrics) | `INSERT OR IGNORE` by `id` |
 
-Local-only SQLite tables (not synced to D1): `schema_migrations`, `sync_state`.
+Local-only SQLite tables (never synced to D1): `schema_migrations`, `sync_state`, `hook_state`, `importer_cursors`.
+
+---
+
+## FK-Safe Sync Ordering
+
+`TelemetryDb.getPendingSyncBatch(limitPerTable)` drains parent tables (`projects`, then `sessions`, then `agent_runs`) fully whenever a table hits `limitPerTable` before sending child table rows (`agent_run_daily_slices`, `prompts`, `llm_calls`, `tool_calls`, `telemetry_events`). This prevents D1 foreign-key errors during large backfills and multi-agent imports.
