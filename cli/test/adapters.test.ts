@@ -59,7 +59,7 @@ describe("Multi-Agent Adapters", () => {
     });
   });
 
-  it("handles Claude Code hooks, PermissionRequest pauses, streaming dedupe, cost-state deltas, and subagents", async () => {
+  it("handles Claude Code hooks, PermissionRequest pauses, per-request 1h cache pricing, fork dedupe, and run gap/overlap fixes", async () => {
     const dir = makeTempDir();
     try {
       const cfg = makeConfig(dir);
@@ -74,6 +74,7 @@ describe("Multi-Agent Adapters", () => {
       const t0 = new Date(2026, 11, 20, 10, 0, 0, 0).getTime();
       const txPath = join(projBucket, "sess-1.jsonl");
       const subTxPath = join(subDir, "agent-abc123.jsonl");
+      const forkTxPath = join(projBucket, "sess-fork.jsonl");
 
       // Initial transcript with duplicate streaming requestId blocks, synthetic model, isMeta, tool_result, and cost-state.
       writeJsonl(txPath, [
@@ -162,10 +163,12 @@ describe("Multi-Agent Adapters", () => {
           sessionId: "sess-1",
           modelUsage: {
             "claude-opus-5-5": { costUSD: 0.4 },
+            "claude-sonnet-5-5": { costUSD: 99.0 },
           },
         },
       ]);
 
+      // Subagent using claude-sonnet-5-5 (subagent-only model must be priced via PricingCatalog, not left at $0).
       writeJsonl(subTxPath, [
         {
           type: "user",
@@ -185,9 +188,24 @@ describe("Multi-Agent Adapters", () => {
           timestamp: new Date(t0 + 6_000).toISOString(),
           message: {
             id: "smsg-1",
-            model: "claude-opus-5-5",
+            model: "claude-sonnet-5-5",
             stop_reason: "end_turn",
             usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        },
+        // 2-hour sleep gap inside subagent must split into a separate run instead of inflating activeMs.
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          agentId: "abc123",
+          requestId: "sub-req-2",
+          cwd: projDir,
+          timestamp: new Date(t0 + 2 * 3_600_000).toISOString(),
+          message: {
+            id: "smsg-2",
+            model: "claude-sonnet-5-5",
+            stop_reason: "end_turn",
+            usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
           },
         },
       ]);
@@ -219,11 +237,12 @@ describe("Multi-Agent Adapters", () => {
       );
       assert.equal(stopRes.shouldBackgroundSync, true);
 
-      // Re-run importer with force=false -> unchanged file skipped, no duplicates.
+      // Re-run importer with force=false -> unchanged files skipped, no duplicates.
       const reimport = await importClaudeSessions(db, cfg, { projectsDir: projectsRoot });
       assert.equal(reimport.skippedUnchanged, 2);
 
-      // Append a second API request + updated cost-state ($0.40 -> $1.00, delta = $0.60) and sync again.
+      // Append a second API request with split 5m/1h ephemeral cache write and sync again with force=true.
+      // Live hook run (6s) and live hook tool (Bash, 500ms, is_error=1) must survive force re-sync.
       writeJsonl(txPath, [
         { type: "ai-title", sessionId: "sess-1", aiTitle: "Fix auth bug" },
         { type: "api-request-route", sessionId: "sess-1", provider: "anthropic" },
@@ -259,45 +278,119 @@ describe("Multi-Agent Adapters", () => {
             id: "msg-2",
             model: "claude-opus-5-5",
             stop_reason: "end_turn",
-            usage: { input_tokens: 200, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+            usage: {
+              input_tokens: 200,
+              output_tokens: 100,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 1500,
+              cache_creation: { ephemeral_5m_input_tokens: 500, ephemeral_1h_input_tokens: 1000 },
+            },
           },
-        },
-        {
-          type: "cost-state",
-          sessionId: "sess-1",
-          modelUsage: { "claude-opus-5-5": { costUSD: 1.0 } },
         },
       ]);
 
       await syncClaudeTranscript(db, cfg, txPath, { sessionIdOverride: "sess-1", force: true });
 
+      // Forked session copying u-real-1, req-1, and tu-1, plus adding a new req-3 and overlapping turn_durations with a 2h gap.
+      writeJsonl(forkTxPath, [
+        {
+          type: "user",
+          sessionId: "sess-fork",
+          uuid: "u-real-1",
+          isMeta: false,
+          cwd: projDir,
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: { role: "user", content: "Fix the bug" },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-fork",
+          requestId: "req-1",
+          cwd: projDir,
+          timestamp: new Date(t0 + 3_000).toISOString(),
+          message: {
+            id: "msg-1",
+            model: "claude-opus-5-5",
+            stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-1", name: "Bash" }],
+            usage: { input_tokens: 100, output_tokens: 200, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 },
+          },
+        },
+        {
+          type: "user",
+          sessionId: "sess-fork",
+          uuid: "u-fork-tr",
+          cwd: projDir,
+          timestamp: new Date(t0 + 4_000).toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: false, content: "ok" }],
+          },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-fork",
+          requestId: "req-3",
+          cwd: projDir,
+          timestamp: new Date(t0 + 2 * 3_600_000 + 5_000).toISOString(),
+          message: {
+            id: "msg-3",
+            model: "claude-opus-5-5",
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        },
+        // Overlapping turn_duration (30s inside a 2h+ span) -> merged & split on the 2h silent gap.
+        {
+          type: "system",
+          subtype: "turn_duration",
+          uuid: "td-short",
+          timestamp: new Date(t0 + 33_000).toISOString(),
+          durationMs: 30_000,
+        },
+        {
+          type: "system",
+          subtype: "turn_duration",
+          uuid: "td-giant",
+          timestamp: new Date(t0 + 2 * 3_600_000 + 10_000).toISOString(),
+          durationMs: 2 * 3_600_000 + 9_000,
+        },
+      ]);
+      await importClaudeSessions(db, cfg, { projectsDir: projectsRoot });
+
       const agents = getAgentsBreakdown(db);
       assert.equal(agents.length, 1);
       assert.equal(agents[0].agent, "claude-code");
-      assert.equal(agents[0].sessions, 2); // main + subagent
-      assert.equal(agents[0].prompts, 2); // u-real-1 + su-1 (u-meta and u-tool-res excluded)
-      assert.equal(agents[0].activeMs, 6_000 + 1_000); // 6s live (4s pause excluded) + 1s subagent
-      assert.ok(Math.abs(agents[0].costTotal - 1.0) < 1e-6);
+      assert.equal(agents[0].sessions, 3); // main + subagent + fork
+      assert.equal(agents[0].prompts, 2); // u-real-1 (deduped across fork) + su-1
+      // Active ms: 6s live (4s pause excluded) + 1s subagent (2h gap split) + 8s fork (overlapping merged & split on 2h gap: [1s..4s]=3s + [2h+5s..2h+10s]=5s).
+      assert.equal(agents[0].activeMs, 6_000 + 1_000 + 3_000 + 5_000);
+      // Cost: req-1 (0.0046) + req-2 (0.0133 w/ 5m+1h cw) + sub-req-1 (0.0003) + req-3 (0.004) = 0.0222
+      assert.ok(Math.abs(agents[0].costTotal - 0.0222) < 1e-8, `expected 0.0222, got ${agents[0].costTotal}`);
 
       const models = getModelsBreakdown(db);
-      assert.equal(models.length, 1);
-      assert.equal(models[0].provider, "anthropic");
-      assert.equal(models[0].modelId, "claude-opus-5-5");
-      assert.equal(models[0].calls, 3); // req-1 (deduped) + req-2 + sub-req-1 (synthetic excluded)
-      // Output tokens: 200 + 100 + 20 = 320 (thinking never double-counted)
-      assert.equal(models[0].outputTokens, 320);
+      const opus = models.find((m) => m.modelId === "claude-opus-5-5")!;
+      const sonnet = models.find((m) => m.modelId === "claude-sonnet-5-5")!;
+      assert.ok(opus && sonnet);
+      assert.equal(opus.calls, 3); // req-1 (deduped across fork) + req-2 + req-3
+      assert.equal(opus.outputTokens, 300); // 200 + 100 + 0
+      assert.equal(sonnet.calls, 2); // sub-req-1 + sub-req-2
+      assert.ok(Math.abs(sonnet.costTotal - 0.0003) < 1e-8);
 
-      // Live hook tool row must win over transcript fallback (duration=500ms, is_error=1).
+      // Live hook tool row must win over transcript fallback & fork copy (duration=500ms, is_error=1).
       const tools = getToolsBreakdown(db);
       assert.equal(tools.rows.length, 1);
       assert.equal(tools.rows[0].toolName, "Bash");
+      assert.equal(tools.rows[0].totalCalls, 1);
       assert.equal(tools.rows[0].errors, 1);
       assert.equal(tools.rows[0].avgDurationMs, 500);
 
-      const req2 = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get("cc:llm:cc:sess-1:req-2") as {
+      const req2 = db.db.prepare("SELECT cost_total, cost_from_provider FROM llm_calls WHERE id = ?").get("cc:llm:req:req-2") as {
         cost_total: number;
+        cost_from_provider: number;
       };
-      assert.ok(Math.abs(req2.cost_total - 0.6) < 1e-6);
+      assert.equal(req2.cost_from_provider, 0);
+      assert.ok(Math.abs(req2.cost_total - 0.0133) < 1e-8, `expected 0.0133 for req-2, got ${req2.cost_total}`);
 
       // Dirty tracking must mark only the affected day (2026-12-20) and sessions, not unrelated dates.
       const dirtyDays = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'day'").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);

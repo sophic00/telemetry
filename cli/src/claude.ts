@@ -43,12 +43,11 @@ interface ClaudeToolState {
 interface ClaudeTranscriptCursor {
   size: number;
   mtimeMs: number;
-  seenRequestIds: string[];
-  prevCostByModel: Record<string, number>;
 }
 
 interface DedupedAssistantCall {
   requestKey: string;
+  hasRealRequestId: boolean;
   timestampMs: number;
   model: string;
   provider: string;
@@ -58,6 +57,7 @@ interface DedupedAssistantCall {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens: number;
   reasoningTokens: number;
   totalTokens: number;
 }
@@ -80,6 +80,7 @@ interface RunEvent {
 }
 
 const SUBAGENT_FILENAME_RE = /^agent-([^/]+)\.jsonl$/;
+const MAX_RUN_GAP_MS = 15 * 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -121,15 +122,6 @@ function countClaudeUserContent(content: unknown): {
   return { isToolResult: hasToolResult, charCount, imageCount };
 }
 
-function weightedTokens(call: DedupedAssistantCall): number {
-  return (
-    call.inputTokens * 1 +
-    call.cacheReadTokens * 0.1 +
-    call.cacheWriteTokens * 1.25 +
-    call.outputTokens * 5
-  );
-}
-
 function reconstructRuns(events: RunEvent[]): Array<{ startMs: number; endMs: number }> {
   const runs: Array<{ startMs: number; endMs: number }> = [];
   let curStart: number | null = null;
@@ -144,7 +136,7 @@ function reconstructRuns(events: RunEvent[]): Array<{ startMs: number; endMs: nu
   };
 
   for (const ev of events) {
-    if (ev.role === "user") {
+    if (ev.role === "user" || (curEnd !== null && ev.startMs - curEnd > MAX_RUN_GAP_MS)) {
       flush();
       curStart = ev.startMs;
       curEnd = ev.endMs;
@@ -155,6 +147,108 @@ function reconstructRuns(events: RunEvent[]): Array<{ startMs: number; endMs: nu
   }
   flush();
   return runs;
+}
+
+function buildTurnDurationRuns(
+  turnDurations: Array<{ id: string; endMs: number; durationMs: number }>,
+  runEvents: RunEvent[],
+  ccSessionId: string,
+  safeStart: number,
+): Array<{ id: string; startMs: number; endMs: number }> {
+  const sorted = turnDurations
+    .map((t) => ({
+      id: t.id,
+      startMs: Math.max(safeStart, t.endMs - t.durationMs),
+      endMs: Math.max(safeStart, t.endMs),
+    }))
+    .sort((a, b) => a.startMs - b.startMs || b.endMs - a.endMs);
+
+  const merged: Array<{ id: string; startMs: number; endMs: number }> = [];
+  for (const item of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && item.startMs <= last.endMs) {
+      last.endMs = Math.max(last.endMs, item.endMs);
+    } else {
+      merged.push(item);
+    }
+  }
+
+  const eventTs: number[] = [];
+  for (const ev of runEvents) {
+    if (ev.startMs > 0) eventTs.push(ev.startMs);
+    if (ev.endMs > 0 && ev.endMs !== ev.startMs) eventTs.push(ev.endMs);
+  }
+  eventTs.sort((a, b) => a - b);
+
+  const out: Array<{ id: string; startMs: number; endMs: number }> = [];
+  for (const ivl of merged) {
+    if (ivl.endMs - ivl.startMs <= MAX_RUN_GAP_MS) {
+      out.push({ id: `cc:run:${ccSessionId}:${ivl.id}`, startMs: ivl.startMs, endMs: ivl.endMs });
+      continue;
+    }
+
+    const inside = eventTs.filter((ts) => ts > ivl.startMs && ts < ivl.endMs);
+    if (inside.length === 0) {
+      out.push({ id: `cc:run:${ccSessionId}:${ivl.id}`, startMs: ivl.startMs, endMs: ivl.endMs });
+      continue;
+    }
+
+    const pts = [ivl.startMs, ...inside, ivl.endMs];
+    const segs: Array<{ startMs: number; endMs: number }> = [];
+    let segStart = pts[0];
+    let segEnd = pts[0];
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i] - segEnd > MAX_RUN_GAP_MS) {
+        if (segEnd > segStart) {
+          segs.push({ startMs: segStart, endMs: segEnd });
+        }
+        segStart = pts[i];
+        segEnd = pts[i];
+      } else {
+        segEnd = pts[i];
+      }
+    }
+    if (segEnd > segStart) {
+      segs.push({ startMs: segStart, endMs: segEnd });
+    }
+
+    if (segs.length === 0) {
+      out.push({ id: `cc:run:${ccSessionId}:${ivl.id}`, startMs: ivl.startMs, endMs: ivl.endMs });
+    } else if (segs.length === 1) {
+      out.push({ id: `cc:run:${ccSessionId}:${ivl.id}`, startMs: segs[0].startMs, endMs: segs[0].endMs });
+    } else {
+      for (let idx = 0; idx < segs.length; idx++) {
+        out.push({
+          id: `cc:run:${ccSessionId}:${ivl.id}:${idx}`,
+          startMs: segs[idx].startMs,
+          endMs: segs[idx].endMs,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+async function readEarliestTimestampMs(filePath: string): Promise<number> {
+  let found = 0;
+  let count = 0;
+  await readJsonlFile(filePath, (line) => {
+    count += 1;
+    try {
+      const obj = JSON.parse(line) as unknown;
+      if (isRecord(obj)) {
+        const ts = parseTs(obj.timestamp, 0);
+        if (ts > 0) found = ts;
+      }
+    } catch {}
+    if (found > 0 || count >= 20) return false;
+  });
+  if (found > 0) return found;
+  try {
+    return Math.round(statSync(filePath).mtimeMs);
+  } catch {
+    return 0;
+  }
 }
 
 function extractSubagentInfo(filePath: string): { isSubagent: boolean; agentId: string | null; parentSessionId: string | null } {
@@ -218,7 +312,7 @@ export async function syncClaudeTranscript(
     return stats;
   }
 
-  let fileStat: { size: number; mtimeMs: number };
+  let fileStat: ClaudeTranscriptCursor;
   try {
     const st = statSync(transcriptPath);
     fileStat = { size: st.size, mtimeMs: Math.round(st.mtimeMs) };
@@ -258,14 +352,13 @@ export async function syncClaudeTranscript(
   let startedAtMs = 0;
   let endedAtMs = 0;
 
-  const prompts: Array<{ id: string; charCount: number; imageCount: number; ts: number }> = [];
+  const prompts: Array<{ id: string; hasRealUuid: boolean; charCount: number; imageCount: number; ts: number }> = [];
   const assistantByRequest = new Map<string, DedupedAssistantCall>();
   const toolUses = new Map<string, ToolUseMeta>();
   const callStartedMs = new Map<string, number>();
   const toolResults: ToolResultMeta[] = [];
   const turnDurations: Array<{ id: string; endMs: number; durationMs: number }> = [];
   const runEvents: RunEvent[] = [];
-  let latestModelUsage: Record<string, { costUSD?: number }> | null = null;
 
   await readJsonlFile(transcriptPath, (line) => {
     let obj: unknown;
@@ -310,11 +403,6 @@ export async function syncClaudeTranscript(
       return;
     }
 
-    if (type === "cost-state" && isRecord(obj.modelUsage)) {
-      latestModelUsage = obj.modelUsage as Record<string, { costUSD?: number }>;
-      return;
-    }
-
     if (type === "call-started" && typeof obj.toolUseId === "string" && obj.toolUseId) {
       if (ts > 0) callStartedMs.set(obj.toolUseId, ts);
       if (typeof obj.name === "string" && obj.name) {
@@ -354,9 +442,12 @@ export async function syncClaudeTranscript(
         return;
       }
       if (!obj.isMeta) {
-        const promptId = typeof obj.uuid === "string" && obj.uuid ? obj.uuid : `${ts}:${prompts.length}`;
+        const trimmedUuid = typeof obj.uuid === "string" ? obj.uuid.trim() : "";
+        const hasRealUuid = trimmedUuid.length > 0;
+        const promptId = hasRealUuid ? trimmedUuid : `${ts}:${prompts.length}`;
         prompts.push({
           id: promptId,
+          hasRealUuid,
           charCount: info.charCount,
           imageCount: info.imageCount,
           ts: ts || Date.now(),
@@ -403,6 +494,11 @@ export async function syncClaudeTranscript(
         0,
         Math.round(typeof u.cache_creation_input_tokens === "number" ? u.cache_creation_input_tokens : 0),
       );
+      const cacheCreation = isRecord(u.cache_creation) ? u.cache_creation : null;
+      const cacheWrite1hTokens =
+        cacheCreation && typeof cacheCreation.ephemeral_1h_input_tokens === "number"
+          ? Math.max(0, Math.round(cacheCreation.ephemeral_1h_input_tokens))
+          : 0;
       const outDetails = isRecord(u.output_tokens_details) ? u.output_tokens_details : null;
       const reasoningTokens = Math.max(
         0,
@@ -410,8 +506,10 @@ export async function syncClaudeTranscript(
       );
       const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
 
+      const trimmedRequestId = typeof obj.requestId === "string" ? obj.requestId.trim() : "";
+      const hasRealRequestId = trimmedRequestId.length > 0;
       const requestKey =
-        (typeof obj.requestId === "string" && obj.requestId) ||
+        trimmedRequestId ||
         (typeof msg.id === "string" && msg.id) ||
         (typeof obj.uuid === "string" && obj.uuid) ||
         String(ts);
@@ -419,6 +517,7 @@ export async function syncClaudeTranscript(
       // Keep the LAST record per requestKey (streaming emits multiple blocks per API request).
       assistantByRequest.set(requestKey, {
         requestKey,
+        hasRealRequestId,
         timestampMs: ts || Date.now(),
         model: normalized.modelId,
         provider: normalized.provider,
@@ -428,6 +527,7 @@ export async function syncClaudeTranscript(
         outputTokens,
         cacheReadTokens,
         cacheWriteTokens,
+        cacheWrite1hTokens,
         reasoningTokens,
         totalTokens,
       });
@@ -459,49 +559,9 @@ export async function syncClaudeTranscript(
   const safeStart = startedAtMs || fileStat.mtimeMs || Date.now();
   const safeEnd = Math.max(safeStart, endedAtMs || safeStart);
 
-  // Allocate cost delta per model proportionally across newly seen requests.
-  const seenSet = new Set<string>(prevCursor?.seenRequestIds ?? []);
-  const prevCostByModel: Record<string, number> = { ...(prevCursor?.prevCostByModel ?? {}) };
-  const newCalls = Array.from(assistantByRequest.values()).filter((c) => !seenSet.has(c.requestKey));
-  const costByRequest = new Map<string, { total: number; fromProvider: number }>();
-
-  if (latestModelUsage) {
-    const newByModel = new Map<string, DedupedAssistantCall[]>();
-    for (const c of newCalls) {
-      const list = newByModel.get(c.model) ?? [];
-      list.push(c);
-      newByModel.set(c.model, list);
-    }
-
-    for (const [rawModel, info] of Object.entries(latestModelUsage)) {
-      if (!isRecord(info) || typeof info.costUSD !== "number" || !Number.isFinite(info.costUSD)) continue;
-      const norm = normalizeModelInfo(rawModel, provider, null);
-      if (!norm) continue;
-      const latestCost = Math.max(0, info.costUSD);
-      const prevCost = Math.max(0, prevCostByModel[norm.modelId] ?? 0);
-      const delta = Math.max(0, latestCost - prevCost);
-      prevCostByModel[norm.modelId] = Math.max(prevCost, latestCost);
-
-      const modelCalls = newByModel.get(norm.modelId);
-      if (!modelCalls || modelCalls.length === 0 || delta <= 0) continue;
-
-      const totalWeight = modelCalls.reduce((sum, c) => sum + weightedTokens(c), 0);
-      for (const c of modelCalls) {
-        const share = totalWeight > 0 ? weightedTokens(c) / totalWeight : 1 / modelCalls.length;
-        costByRequest.set(c.requestKey, { total: delta * share, fromProvider: 1 });
-      }
-    }
-  }
-
-  for (const c of newCalls) seenSet.add(c.requestKey);
-
   const syntheticRuns =
     turnDurations.length > 0
-      ? turnDurations.map((t) => ({
-          id: `cc:run:${ccSessionId}:${t.id}`,
-          startMs: Math.max(safeStart, t.endMs - t.durationMs),
-          endMs: Math.max(safeStart, t.endMs),
-        }))
+      ? buildTurnDurationRuns(turnDurations, runEvents, ccSessionId, safeStart)
       : reconstructRuns(runEvents).map((r, i) => ({
           id: `cc:run:${ccSessionId}:${i}`,
           startMs: r.startMs,
@@ -521,12 +581,33 @@ export async function syncClaudeTranscript(
     return stats;
   }
 
-  const shouldInsertRuns = !db.hasSessionAgentRuns(ccSessionId);
+  const shouldReplaceSyntheticRuns = Boolean(opts.force) && !db.hasLiveAgentRuns(ccSessionId, "cc:run:");
+  const shouldInsertRuns = shouldReplaceSyntheticRuns || !db.hasSessionAgentRuns(ccSessionId);
   const pricing = opts.pricing ?? loadPricingCatalog(cfg);
 
   db.db.exec("BEGIN IMMEDIATE");
   try {
     const dirtyDates = new Set<string>();
+    const replaceDates = new Set<string>();
+
+    if (opts.force) {
+      for (const row of db.db
+        .prepare("DELETE FROM prompts WHERE session_id = ? RETURNING local_date")
+        .all(ccSessionId) as Array<{ local_date: string }>) {
+        replaceDates.add(row.local_date);
+      }
+      for (const row of db.db
+        .prepare("DELETE FROM llm_calls WHERE session_id = ? RETURNING local_date")
+        .all(ccSessionId) as Array<{ local_date: string }>) {
+        replaceDates.add(row.local_date);
+      }
+      // Prune legacy session-scoped tool_calls IDs (`cc:cc:...`) replaced by `cc:tool:...`.
+      for (const row of db.db
+        .prepare("DELETE FROM tool_calls WHERE session_id = ? AND id LIKE 'cc:cc:%' RETURNING local_date")
+        .all(ccSessionId) as Array<{ local_date: string }>) {
+        replaceDates.add(row.local_date);
+      }
+    }
 
     db.upsertProject({
       id: project.id,
@@ -556,6 +637,7 @@ export async function syncClaudeTranscript(
 
     for (const p of prompts) {
       const localDate = toLocalDate(p.ts);
+      const promptRowId = p.hasRealUuid ? `cc:prompt:uuid:${p.id}` : `cc:prompt:${ccSessionId}:${p.id}`;
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO prompts (
@@ -564,7 +646,7 @@ export async function syncClaudeTranscript(
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          `cc:prompt:${ccSessionId}:${p.id}`,
+          promptRowId,
           cfg.machineId,
           ccSessionId,
           localDate,
@@ -581,28 +663,21 @@ export async function syncClaudeTranscript(
     }
 
     for (const c of assistantByRequest.values()) {
-      let costInfo = costByRequest.get(c.requestKey) ?? { total: 0, fromProvider: 0 };
-      let costInput = 0;
-      let costOutput = 0;
-      let costCacheRead = 0;
-      let costCacheWrite = 0;
-      // Only fall back to API-rate estimates for non-subagent Claude Code calls;
-      // parent `cost-state` already includes subagent usage.
-      if (!isSubagent && costInfo.total === 0) {
-        const est = pricing.estimate(c.provider, c.model, {
+      const est = pricing.estimate(
+        c.provider,
+        c.model,
+        {
           inputTokens: c.inputTokens,
           outputTokens: c.outputTokens,
           cacheReadTokens: c.cacheReadTokens,
           cacheWriteTokens: c.cacheWriteTokens,
-        });
-        if (est) {
-          costInput = est.costInput;
-          costOutput = est.costOutput;
-          costCacheRead = est.costCacheRead;
-          costCacheWrite = est.costCacheWrite;
-          costInfo = { total: est.costTotal, fromProvider: 0 };
-        }
-      }
+          cacheWrite1hTokens: c.cacheWrite1hTokens,
+        },
+        { createdAtMs: c.timestampMs },
+      );
+      const llmRowId = c.hasRealRequestId
+        ? `cc:llm:req:${c.requestKey}`
+        : `cc:llm:${ccSessionId}:${c.requestKey}`;
       const localDate = toLocalDate(c.timestampMs);
       const info = db.db
         .prepare(
@@ -616,7 +691,7 @@ export async function syncClaudeTranscript(
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          `cc:llm:${ccSessionId}:${c.requestKey}`,
+          llmRowId,
           cfg.machineId,
           ccSessionId,
           localDate,
@@ -632,12 +707,12 @@ export async function syncClaudeTranscript(
           c.cacheWriteTokens,
           c.reasoningTokens,
           c.totalTokens,
-          costInput,
-          costOutput,
-          costCacheRead,
-          costCacheWrite,
-          costInfo.total,
-          costInfo.fromProvider,
+          est?.costInput ?? 0,
+          est?.costOutput ?? 0,
+          est?.costCacheRead ?? 0,
+          est?.costCacheWrite ?? 0,
+          est?.costTotal ?? 0,
+          0,
           null,
           0,
           c.timestampMs,
@@ -662,7 +737,7 @@ export async function syncClaudeTranscript(
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          `cc:${ccSessionId}:${tr.toolUseId}`,
+          `cc:tool:${tr.toolUseId}`,
           cfg.machineId,
           ccSessionId,
           localDate,
@@ -678,6 +753,25 @@ export async function syncClaudeTranscript(
         stats.toolCallsInserted += 1;
         dirtyDates.add(localDate);
       }
+    }
+
+    if (shouldReplaceSyntheticRuns) {
+      const oldSliceDates = db.db
+        .prepare(
+          `SELECT DISTINCT local_date
+           FROM agent_run_daily_slices
+           WHERE session_id = ? AND run_id LIKE 'cc:run:%'`,
+        )
+        .all(ccSessionId) as Array<{ local_date: string }>;
+      for (const row of oldSliceDates) {
+        replaceDates.add(row.local_date);
+      }
+      db.db
+        .prepare("DELETE FROM agent_run_daily_slices WHERE session_id = ? AND run_id LIKE 'cc:run:%'")
+        .run(ccSessionId);
+      db.db
+        .prepare("DELETE FROM agent_runs WHERE session_id = ? AND id LIKE 'cc:run:%'")
+        .run(ccSessionId);
     }
 
     if (shouldInsertRuns) {
@@ -712,23 +806,19 @@ export async function syncClaudeTranscript(
     }
 
     const nowMs = Date.now();
-    for (const d of dirtyDates) {
-      db.markDirty("day", d, nowMs);
+    for (const d of replaceDates) {
+      db.markDirty("day", d, nowMs, true);
     }
-    if (dirtyDates.size > 0) {
+    for (const d of dirtyDates) {
+      if (!replaceDates.has(d)) {
+        db.markDirty("day", d, nowMs, false);
+      }
+    }
+    if (dirtyDates.size > 0 || replaceDates.size > 0) {
       db.markDirty("session", ccSessionId, nowMs);
     }
 
-    db.setImporterCursor(
-      cursorKey,
-      {
-        size: fileStat.size,
-        mtimeMs: fileStat.mtimeMs,
-        seenRequestIds: Array.from(seenSet),
-        prevCostByModel,
-      } satisfies ClaudeTranscriptCursor,
-      nowMs,
-    );
+    db.setImporterCursor(cursorKey, fileStat, nowMs);
 
     db.db.exec("COMMIT");
   } catch (err) {
@@ -740,7 +830,14 @@ export async function syncClaudeTranscript(
   stats.subagentsImported += isSubagent ? 1 : 0;
 
   if (opts.includeSubagents && !isSubagent) {
-    await syncSiblingSubagents(db, cfg, transcriptPath, rawSessionId, opts, stats);
+    await syncSiblingSubagents(
+      db,
+      cfg,
+      transcriptPath,
+      rawSessionId,
+      { ...opts, pricing },
+      stats,
+    );
   }
 
   return stats;
@@ -755,6 +852,7 @@ async function syncSiblingSubagents(
     force?: boolean;
     dryRun?: boolean;
     projectCache?: Map<string, ResolvedProject>;
+    pricing?: PricingCatalog;
   },
   stats: ClaudeTranscriptStats,
 ): Promise<void> {
@@ -774,6 +872,7 @@ async function syncSiblingSubagents(
       dryRun: opts.dryRun,
       includeSubagents: false,
       projectCache: opts.projectCache,
+      pricing: opts.pricing,
     });
     mergeStats(stats, subStats);
   }
@@ -949,7 +1048,7 @@ export async function handleClaudeHook(
         prevTool && nowMs >= prevTool.startedAtMs ? Math.max(0, nowMs - prevTool.startedAtMs) : null;
 
       db.insertToolCall({
-        id: `cc:${sessionId}:${toolUseId}`,
+        id: `cc:tool:${toolUseId}`,
         machine_id: cfg.machineId,
         session_id: sessionId,
         local_date: toLocalDate(nowMs),
@@ -1049,6 +1148,7 @@ export async function importClaudeSessions(
 
   const projectCache = new Map<string, ResolvedProject>();
   const pricing = loadPricingCatalog(cfg);
+  const candidates: Array<{ txPath: string; firstTs: number }> = [];
   const projEntries = readdirSync(projectsDir, { withFileTypes: true });
   for (const projEntry of projEntries) {
     if (!projEntry.isDirectory()) continue;
@@ -1057,18 +1157,24 @@ export async function importClaudeSessions(
     for (const item of items) {
       if (!item.isFile() || !item.name.endsWith(".jsonl")) continue;
       const txPath = join(projPath, item.name);
-      try {
-        const s = await syncClaudeTranscript(db, cfg, txPath, {
-          dryRun: opts.dryRun,
-          force: opts.force,
-          includeSubagents: true,
-          projectCache,
-          pricing,
-        });
-        mergeStats(stats, s);
-      } catch (err) {
-        stats.errors.push(`${txPath}: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      const firstTs = await readEarliestTimestampMs(txPath);
+      candidates.push({ txPath, firstTs });
+    }
+  }
+  candidates.sort((a, b) => a.firstTs - b.firstTs || a.txPath.localeCompare(b.txPath));
+
+  for (const { txPath } of candidates) {
+    try {
+      const s = await syncClaudeTranscript(db, cfg, txPath, {
+        dryRun: opts.dryRun,
+        force: opts.force,
+        includeSubagents: true,
+        projectCache,
+        pricing,
+      });
+      mergeStats(stats, s);
+    } catch (err) {
+      stats.errors.push(`${txPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return stats;
