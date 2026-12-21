@@ -52,6 +52,10 @@ interface OpenCodeToolPartRow {
   data: string;
 }
 
+const MAX_TURN_TAIL_MS = 10 * 60_000;
+const MAX_IDLE_GAP_MS = 10 * 60_000;
+const MAX_RUN_GAP_MS = 15 * 60_000;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -193,6 +197,64 @@ export async function importOpenCodeSessions(
         ownMessages.push(m);
       }
 
+      const tools: Array<{
+        id: string;
+        toolCallId: string;
+        toolName: string;
+        durationMs: number | null;
+        isError: number;
+        createdAtMs: number;
+      }> = [];
+      const skippedForkToolIds: string[] = [];
+      const maxToolEndByMsgId = new Map<string, number>();
+
+      for (const tp of toolParts) {
+        const toolCallId = tp.call_id && tp.call_id.trim() ? tp.call_id.trim() : `${tp.message_id}:${tp.ordinal}`;
+        const toolRowId = `oc:${s.id}:${toolCallId}`;
+        if (
+          skippedForkMessageIds.has(tp.message_id) ||
+          (forkCutoff.kind === "time" && tp.time_created < forkCutoff.createdBeforeMs)
+        ) {
+          skippedForkToolIds.push(toolRowId);
+          continue;
+        }
+
+        let data: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(tp.data) as unknown;
+          if (isRecord(parsed)) data = parsed;
+        } catch {
+          continue;
+        }
+        const timeObj = isRecord(data.time) ? data.time : null;
+        const createdMs = num(timeObj?.created) || tp.time_created;
+        const ranMs = num(timeObj?.ran) || createdMs;
+        const completedMs = num(timeObj?.completed) || ranMs;
+        const toolEndMs = Math.max(createdMs, ranMs, completedMs);
+        if (toolEndMs > (maxToolEndByMsgId.get(tp.message_id) ?? 0)) {
+          maxToolEndByMsgId.set(tp.message_id, toolEndMs);
+        }
+
+        const stateObj = isRecord(data.state) ? data.state : null;
+        const status = stateObj && typeof stateObj.status === "string" ? stateObj.status : "";
+        if (status !== "completed" && status !== "error") continue;
+
+        const durationMs =
+          timeObj && typeof timeObj.completed === "number" && completedMs >= ranMs
+            ? Math.round(completedMs - ranMs)
+            : null;
+        const toolName = typeof data.name === "string" && data.name.trim() ? data.name.trim() : "unknown";
+
+        tools.push({
+          id: toolRowId,
+          toolCallId,
+          toolName,
+          durationMs,
+          isError: status === "error" ? 1 : 0,
+          createdAtMs: createdMs,
+        });
+      }
+
       const prompts: Array<{ id: string; charCount: number; imageCount: number; ts: number }> = [];
       const llmCalls: Array<{
         id: string;
@@ -246,6 +308,10 @@ export async function importOpenCodeSessions(
         }
         const timeObj = isRecord(data.time) ? data.time : null;
         const createdMs = num(timeObj?.created) || m.time_created;
+        const streamedMs =
+          timeObj && typeof timeObj.streamed === "number" && Number.isFinite(timeObj.streamed)
+            ? timeObj.streamed
+            : null;
         const completedMs = num(timeObj?.completed) || createdMs;
 
         if (m.type === "user") {
@@ -265,11 +331,13 @@ export async function importOpenCodeSessions(
         }
 
         if (m.type === "idle") {
-          if (curRunEnd !== null) {
-            curRunEnd = Math.max(curRunEnd, createdMs);
+          // Only extend run end to `idle` if it arrived shortly after the last active turn;
+          // a delayed recovery `idle` after sleep/restart must not inflate active hours.
+          if (curRunEnd !== null && createdMs >= curRunEnd && createdMs - curRunEnd <= MAX_IDLE_GAP_MS) {
+            curRunEnd = createdMs;
           }
           const outcome = typeof data.outcome === "string" ? data.outcome : "";
-          flushRun(outcome === "error" || outcome === "aborted" ? "aborted" : "completed");
+          flushRun(outcome === "error" || outcome === "aborted" || outcome === "failed" ? "aborted" : "completed");
           continue;
         }
 
@@ -304,10 +372,17 @@ export async function importOpenCodeSessions(
             modelObj && typeof modelObj.variant === "string" && modelObj.variant
               ? modelObj.variant
               : null;
+
+          // Prefer `time.streamed` for LLM response duration so permission/sleep waits
+          // before `time.completed` do not inflate call latency.
+          const llmEndMs =
+            streamedMs !== null && streamedMs >= createdMs
+              ? streamedMs
+              : hasCompleted && completedMs >= createdMs
+                ? completedMs
+                : null;
           const durationMs =
-            hasCompleted && createdMs > 0 && completedMs >= createdMs
-              ? Math.round(completedMs - createdMs)
-              : null;
+            llmEndMs !== null && createdMs > 0 ? Math.round(llmEndMs - createdMs) : null;
 
           const providerCost = Math.max(0, num(data.cost));
           let costInput = 0;
@@ -362,67 +437,26 @@ export async function importOpenCodeSessions(
             createdAtMs: createdMs,
           });
 
+          // Split across large crash/resume idle gaps so multi-day pauses don't count as active time.
+          if (curRunId && curRunEnd !== null && createdMs > curRunEnd && createdMs - curRunEnd > MAX_RUN_GAP_MS) {
+            flushRun("interrupted");
+          }
           if (!curRunId) {
             curRunId = `oc:run:${s.id}:${m.id}`;
             curRunStart = createdMs;
           }
-          curRunEnd = Math.max(curRunEnd ?? completedMs, completedMs);
+
+          // Bound the tail between stream/tool completion and `time.completed` to exclude
+          // long permission/sleep waits from active run duration.
+          const baseEndMs = Math.max(createdMs, streamedMs ?? createdMs, maxToolEndByMsgId.get(m.id) ?? 0);
+          const turnActiveEndMs =
+            hasCompleted && completedMs >= baseEndMs && completedMs - baseEndMs <= MAX_TURN_TAIL_MS
+              ? completedMs
+              : baseEndMs;
+          curRunEnd = Math.max(curRunEnd ?? turnActiveEndMs, turnActiveEndMs);
         }
       }
       flushRun(s.time_idle ? "completed" : "interrupted");
-
-      const tools: Array<{
-        id: string;
-        toolCallId: string;
-        toolName: string;
-        durationMs: number | null;
-        isError: number;
-        createdAtMs: number;
-      }> = [];
-
-      const skippedForkToolIds: string[] = [];
-
-      for (const tp of toolParts) {
-        const toolCallId = tp.call_id && tp.call_id.trim() ? tp.call_id.trim() : `${tp.message_id}:${tp.ordinal}`;
-        const toolRowId = `oc:${s.id}:${toolCallId}`;
-        if (
-          skippedForkMessageIds.has(tp.message_id) ||
-          (forkCutoff.kind === "time" && tp.time_created < forkCutoff.createdBeforeMs)
-        ) {
-          skippedForkToolIds.push(toolRowId);
-          continue;
-        }
-
-        let data: Record<string, unknown> = {};
-        try {
-          const parsed = JSON.parse(tp.data) as unknown;
-          if (isRecord(parsed)) data = parsed;
-        } catch {
-          continue;
-        }
-        const stateObj = isRecord(data.state) ? data.state : null;
-        const status = stateObj && typeof stateObj.status === "string" ? stateObj.status : "";
-        if (status !== "completed" && status !== "error") continue;
-
-        const timeObj = isRecord(data.time) ? data.time : null;
-        const createdMs = num(timeObj?.created) || tp.time_created;
-        const ranMs = num(timeObj?.ran) || createdMs;
-        const completedMs = num(timeObj?.completed) || ranMs;
-        const durationMs =
-          timeObj && typeof timeObj.completed === "number" && completedMs >= ranMs
-            ? Math.round(completedMs - ranMs)
-            : null;
-        const toolName = typeof data.name === "string" && data.name.trim() ? data.name.trim() : "unknown";
-
-        tools.push({
-          id: toolRowId,
-          toolCallId,
-          toolName,
-          durationMs,
-          isError: status === "error" ? 1 : 0,
-          createdAtMs: createdMs,
-        });
-      }
 
       if (opts.dryRun || !db) {
         stats.sessionsImported += s.parent_id ? 0 : 1;

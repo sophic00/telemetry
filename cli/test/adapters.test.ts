@@ -672,6 +672,277 @@ describe("Multi-Agent Adapters", () => {
     }
   });
 
+  it("estimates $0 opencode-go costs with DeepSeek 2x peak hours, skips forked ancestor messages, and caps multi-day idle gaps", async () => {
+    const dir = makeTempDir();
+    try {
+      const storePath = join(dir, "models-store.json");
+      writeFileSync(
+        storePath,
+        JSON.stringify({
+          "opencode-go": {
+            models: [
+              { id: "deepseek-v4.1-flash", cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 } },
+              { id: "glm-5.3", cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 } },
+            ],
+          },
+        }),
+        "utf8",
+      );
+
+      const cfg: TelemetryConfig = { ...makeConfig(dir), modelsStorePath: storePath };
+      const db = new TelemetryDb(cfg.dbPath);
+      const projDir = join(dir, "oc-proj-fix");
+      mkdirSync(projDir, { recursive: true });
+      const ocDbPath = join(dir, "opencode.db");
+
+      const oc = new DatabaseSync(ocDbPath);
+      oc.exec(`
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY,
+          parent_id TEXT,
+          fork_session_id TEXT,
+          fork_boundary TEXT,
+          directory TEXT NOT NULL,
+          title TEXT,
+          agent TEXT,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          time_idle INTEGER
+        );
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          time_created INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+          message_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          call_id TEXT,
+          time_created INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+
+      // Exact timestamps from request-logs-2026-12-21.csv:
+      // Thu 2026-12-17T09:59:57.573Z (peak 2x) and Thu 2026-12-17T10:00:09.209Z (off-peak 1x)
+      const peakTs = Date.UTC(2026, 11, 17, 9, 59, 57);
+      const offPeakTs = Date.UTC(2026, 11, 17, 10, 0, 9);
+      const dayLaterTs = offPeakTs + 48 * 3_600_000;
+
+      // Session 1: $0 opencode-go peak + off-peak + free model + multi-day sleep/idle gap.
+      oc.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "ses-main",
+        null,
+        null,
+        null,
+        projDir,
+        "Main session",
+        "build",
+        peakTs - 1_000,
+        dayLaterTs,
+        dayLaterTs,
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-u1",
+        "ses-main",
+        "user",
+        1,
+        peakTs - 1_000,
+        JSON.stringify({ text: "Run task", time: { created: peakTs - 1_000 } }),
+      );
+      // Peak 2x call: matches CSV row 729 (in=1467, out=267, reasoning=1623 -> out+reas=1890, cacheRead=483072 -> cost=$0.005606532)
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-peak",
+        "ses-main",
+        "assistant",
+        2,
+        peakTs,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          finish: "tool-calls",
+          cost: 0,
+          tokens: { input: 1467, output: 267, reasoning: 1623, cache: { read: 483072, write: 0 } },
+          time: { created: peakTs, streamed: peakTs + 5_000, completed: peakTs + 6_000 },
+        }),
+      );
+      // Off-peak 1x call: matches CSV row 2 (in=337, out=95, reasoning=314 -> out+reas=409, cacheRead=205824 -> cost=$0.000913422)
+      // Also has a 48h sleep stall between streamed (5s) and completed (48h) that must NOT count as active hours.
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-offpeak",
+        "ses-main",
+        "assistant",
+        3,
+        offPeakTs,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 337, output: 95, reasoning: 314, cache: { read: 205824, write: 0 } },
+          time: { created: offPeakTs, streamed: offPeakTs + 5_000, completed: offPeakTs + 24 * 3_600_000 },
+        }),
+      );
+      // Free model must remain $0 even with tokens.
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-free",
+        "ses-main",
+        "assistant",
+        4,
+        offPeakTs + 6_000,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash-free", providerID: "opencode", variant: "max" },
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 5000, output: 1000, reasoning: 500, cache: { read: 10000, write: 0 } },
+          time: { created: offPeakTs + 6_000, streamed: offPeakTs + 8_000, completed: offPeakTs + 8_000 },
+        }),
+      );
+      // Idle arrives 48 hours later on restart — must NOT extend run by 48h.
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-idle-late",
+        "ses-main",
+        "idle",
+        5,
+        dayLaterTs,
+        JSON.stringify({ outcome: "failed", time: { created: dayLaterTs } }),
+      );
+      oc.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "m-peak",
+        "ses-main",
+        0,
+        "tool",
+        "tc-orig",
+        peakTs + 5_000,
+        JSON.stringify({
+          name: "bash",
+          state: { status: "completed" },
+          time: { created: peakTs + 5_000, ran: peakTs + 5_100, completed: peakTs + 5_500 },
+        }),
+      );
+
+      // Session 2: Forked from ses-main through m-offpeak — copied ancestor messages must be skipped.
+      const forkCreated = offPeakTs + 60_000;
+      oc.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "ses-fork",
+        null,
+        "ses-main",
+        JSON.stringify({ type: "through", messageID: "m-offpeak" }),
+        projDir,
+        "Main session (fork #1)",
+        "build",
+        forkCreated,
+        forkCreated + 10_000,
+        forkCreated + 10_000,
+      );
+      // Copied ancestor rows (seq <= 3) with synthetic fork IDs
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-fork-copy_1",
+        "ses-fork",
+        "user",
+        1,
+        peakTs - 1_000,
+        JSON.stringify({ text: "Run task", time: { created: peakTs - 1_000 } }),
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-fork-copy_2",
+        "ses-fork",
+        "assistant",
+        2,
+        peakTs,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          finish: "tool-calls",
+          cost: 0,
+          tokens: { input: 1467, output: 267, reasoning: 1623, cache: { read: 483072, write: 0 } },
+          time: { created: peakTs, streamed: peakTs + 5_000, completed: peakTs + 6_000 },
+        }),
+      );
+      oc.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "m-fork-copy_2",
+        "ses-fork",
+        0,
+        "tool",
+        "tc-orig",
+        peakTs + 5_000,
+        JSON.stringify({
+          name: "bash",
+          state: { status: "completed" },
+          time: { created: peakTs + 5_000, ran: peakTs + 5_100, completed: peakTs + 5_500 },
+        }),
+      );
+      // Post-fork message (seq > 3) MUST be imported.
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-fork-u2",
+        "ses-fork",
+        "user",
+        10,
+        forkCreated + 1_000,
+        JSON.stringify({ text: "Continue on fork", time: { created: forkCreated + 1_000 } }),
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-fork-a2",
+        "ses-fork",
+        "assistant",
+        11,
+        forkCreated + 2_000,
+        JSON.stringify({
+          model: { id: "glm-5.3", providerID: "opencode-go", variant: "max" },
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 1_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: forkCreated + 2_000, streamed: forkCreated + 4_000, completed: forkCreated + 4_000 },
+        }),
+      );
+      oc.close();
+
+      const res = await importOpenCodeSessions(db, cfg, { openCodeDbPath: ocDbPath });
+      assert.deepEqual(res.errors, []);
+      // Only 2 prompts (1 main + 1 post-fork), 4 llm_calls (3 main + 1 post-fork), 1 tool (copied fork tool skipped).
+      assert.equal(res.promptsInserted, 2);
+      assert.equal(res.llmCallsInserted, 4);
+      assert.equal(res.toolCallsInserted, 1);
+
+      const peakRow = db.db
+        .prepare("SELECT cost_total, cost_from_provider, duration_ms FROM llm_calls WHERE id = 'oc:llm:ses-main:m-peak'")
+        .get() as { cost_total: number; cost_from_provider: number; duration_ms: number };
+      assert.equal(peakRow.cost_from_provider, 0);
+      assert.ok(Math.abs(peakRow.cost_total - 0.005606532) < 1e-8, `expected peak 2x cost 0.005606532, got ${peakRow.cost_total}`);
+      assert.equal(peakRow.duration_ms, 5_000);
+
+      const offPeakRow = db.db
+        .prepare("SELECT cost_total, cost_from_provider, duration_ms FROM llm_calls WHERE id = 'oc:llm:ses-main:m-offpeak'")
+        .get() as { cost_total: number; cost_from_provider: number; duration_ms: number };
+      assert.equal(offPeakRow.cost_from_provider, 0);
+      assert.ok(Math.abs(offPeakRow.cost_total - 0.000913422) < 1e-8, `expected off-peak 1x cost 0.000913422, got ${offPeakRow.cost_total}`);
+      assert.equal(offPeakRow.duration_ms, 5_000);
+
+      const freeRow = db.db
+        .prepare("SELECT cost_total FROM llm_calls WHERE id = 'oc:llm:ses-main:m-free'")
+        .get() as { cost_total: number };
+      assert.equal(freeRow.cost_total, 0);
+
+      // GLM-5.3 has NO peak multiplier (flat $1.40/1M input).
+      const glmRow = db.db
+        .prepare("SELECT cost_total FROM llm_calls WHERE id = 'oc:llm:ses-fork:m-fork-a2'")
+        .get() as { cost_total: number };
+      assert.ok(Math.abs(glmRow.cost_total - 1.4) < 1e-9);
+
+      // Main run must NOT include the 24h stall or 48h delayed idle (actual span is ~21 seconds).
+      const mainRun = db.db
+        .prepare("SELECT active_ms FROM agent_runs WHERE session_id = 'oc:ses-main'")
+        .get() as { active_ms: number };
+      assert.ok(mainRun.active_ms > 0 && mainRun.active_ms < 60_000, `expected <60s active_ms, got ${mainRun.active_ms}`);
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("loads PricingCatalog with priority, dot/hyphen matching, tiers, overrides, and reprices $0 antigravity/claude/opencode rows", () => {
     const dir = makeTempDir();
     try {
