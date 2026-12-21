@@ -13,6 +13,7 @@
     {
       "binding": "DB",
       "database_name": "pi-telemetry-db",
+      "database_id": "b3bd25fa-e7da-43b8-947c-675b10d33cc4",
       "migrations_dir": "./migrations"
     }
   ],
