@@ -1,0 +1,13 @@
+{
+  "name": "agent-telemetry-cli",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agent-telemetry": "./bin/agent-telemetry"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "../app/node_modules/.bin/tsc --noEmit"
+  }
+}
