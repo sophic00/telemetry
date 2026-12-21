@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -7,7 +8,7 @@ import { readJsonlFile } from "../../core/src/jsonl.ts";
 import { normalizeModelInfo } from "../../core/src/model.ts";
 import { loadPricingCatalog, type PricingCatalog } from "../../core/src/pricing.ts";
 import { resolveProject, type ResolvedProject } from "../../core/src/project.ts";
-import { splitRunAcrossMidnights, toLocalDate } from "../../core/src/time.ts";
+import { splitRunAcrossMidnights, toLocalDate, type PauseInterval } from "../../core/src/time.ts";
 
 export interface ClaudeTranscriptStats {
   sessionsImported: number;
@@ -19,6 +20,24 @@ export interface ClaudeTranscriptStats {
   skippedUnchanged: number;
   badLines: number;
   errors: string[];
+}
+
+export interface ClaudeHookResult {
+  shouldBackgroundSync: boolean;
+}
+
+interface ClaudeRunState {
+  runId: string;
+  sessionId: string;
+  startedAtMs: number;
+  lastHeartbeatMs: number;
+  pauses: PauseInterval[];
+  openPauseStartMs: number | null;
+}
+
+interface ClaudeToolState {
+  toolName: string;
+  startedAtMs: number;
 }
 
 interface ClaudeTranscriptCursor {
@@ -757,6 +776,261 @@ async function syncSiblingSubagents(
       projectCache: opts.projectCache,
     });
     mergeStats(stats, subStats);
+  }
+}
+
+function closeOpenPause(run: ClaudeRunState, nowMs: number): void {
+  if (run.openPauseStartMs !== null) {
+    run.pauses.push({ startMs: run.openPauseStartMs, endMs: Math.max(run.openPauseStartMs, nowMs) });
+    run.openPauseStartMs = null;
+  }
+}
+
+function pulseRun(db: TelemetryDb, run: ClaudeRunState, nowMs: number): void {
+  run.lastHeartbeatMs = Math.max(run.lastHeartbeatMs, nowMs);
+  const pauses = [...run.pauses];
+  if (run.openPauseStartMs !== null) {
+    pauses.push({ startMs: run.openPauseStartMs, endMs: Math.max(run.openPauseStartMs, nowMs) });
+  }
+  const slices = splitRunAcrossMidnights(run.startedAtMs, nowMs, pauses);
+  const activeMs = slices.reduce((sum, s) => sum + s.activeMs, 0);
+  const uiWaitMs = slices.reduce((sum, s) => sum + s.uiWaitMs, 0);
+  db.updateRunHeartbeat(run.runId, run.lastHeartbeatMs, uiWaitMs, activeMs, nowMs);
+}
+
+function ensureClaudeSession(
+  db: TelemetryDb,
+  cfg: TelemetryConfig,
+  rawSessionId: string,
+  cwd: string,
+  nowMs: number,
+  extra: { isSubagent?: boolean; parentSessionId?: string | null; mode?: string } = {},
+): string {
+  const project = resolveProject(cwd || process.cwd(), cfg.machineId);
+  db.upsertProject({
+    id: project.id,
+    machine_id: cfg.machineId,
+    name: project.name,
+    root_path: project.rootPath,
+    repo_remote: project.repoRemote,
+    created_at_ms: nowMs,
+    updated_at_ms: nowMs,
+  });
+
+  const sessionId = `cc:${rawSessionId}`;
+  db.upsertSession({
+    id: sessionId,
+    machine_id: cfg.machineId,
+    project_id: project.id,
+    agent: "claude-code",
+    mode: extra.mode ?? "cli",
+    git_branch: project.gitBranch,
+    session_name: null,
+    is_subagent: extra.isSubagent ? 1 : 0,
+    parent_session_id: extra.parentSessionId ?? null,
+    is_ephemeral: 0,
+    started_at_ms: nowMs,
+    ended_at_ms: null,
+    updated_at_ms: nowMs,
+  });
+  return sessionId;
+}
+
+export async function handleClaudeHook(
+  eventName: string,
+  payload: Record<string, unknown>,
+  db: TelemetryDb,
+  cfg: TelemetryConfig,
+  nowMs = Date.now(),
+): Promise<ClaudeHookResult> {
+  const rawSessionId = typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+  if (!rawSessionId) return { shouldBackgroundSync: false };
+  const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : process.cwd();
+  const transcriptPath = typeof payload.transcript_path === "string" ? payload.transcript_path.trim() : "";
+  const runKey = `cc:run:${rawSessionId}`;
+
+  switch (eventName) {
+    case "SessionStart": {
+      db.recoverCrashedRuns(cfg.machineId, nowMs);
+      ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      return { shouldBackgroundSync: false };
+    }
+
+    case "UserPromptSubmit": {
+      const sessionId = ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      const existing = db.getHookState<ClaudeRunState>(runKey);
+      if (existing) {
+        closeOpenPause(existing, nowMs);
+        const slices = splitRunAcrossMidnights(existing.startedAtMs, nowMs, existing.pauses);
+        db.upsertAgentRun({
+          id: existing.runId,
+          machine_id: cfg.machineId,
+          session_id: sessionId,
+          pid: null,
+          status: "interrupted",
+          started_at_ms: existing.startedAtMs,
+          ended_at_ms: nowMs,
+          last_heartbeat_ms: Math.max(existing.lastHeartbeatMs, nowMs),
+          ui_wait_ms: slices.reduce((sum, s) => sum + s.uiWaitMs, 0),
+          active_ms: slices.reduce((sum, s) => sum + s.activeMs, 0),
+          updated_at_ms: nowMs,
+        });
+        db.replaceRunDailySlices(existing.runId, cfg.machineId, sessionId, slices, nowMs);
+      }
+
+      const runState: ClaudeRunState = {
+        runId: randomUUID(),
+        sessionId,
+        startedAtMs: nowMs,
+        lastHeartbeatMs: nowMs,
+        pauses: [],
+        openPauseStartMs: null,
+      };
+      db.setHookState(runKey, runState, nowMs);
+      db.upsertAgentRun({
+        id: runState.runId,
+        machine_id: cfg.machineId,
+        session_id: sessionId,
+        pid: null,
+        status: "running",
+        started_at_ms: nowMs,
+        ended_at_ms: null,
+        last_heartbeat_ms: nowMs,
+        ui_wait_ms: 0,
+        active_ms: 0,
+        updated_at_ms: nowMs,
+      });
+      return { shouldBackgroundSync: false };
+    }
+
+    case "PermissionRequest": {
+      const runState = db.getHookState<ClaudeRunState>(runKey);
+      if (runState && runState.openPauseStartMs === null) {
+        runState.openPauseStartMs = nowMs;
+        db.setHookState(runKey, runState, nowMs);
+      }
+      return { shouldBackgroundSync: false };
+    }
+
+    case "PreToolUse": {
+      ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      const runState = db.getHookState<ClaudeRunState>(runKey);
+      if (runState) {
+        closeOpenPause(runState, nowMs);
+        pulseRun(db, runState, nowMs);
+        db.setHookState(runKey, runState, nowMs);
+      }
+      const toolUseId = typeof payload.tool_use_id === "string" ? payload.tool_use_id.trim() : "";
+      const toolName = typeof payload.tool_name === "string" && payload.tool_name.trim() ? payload.tool_name.trim() : "unknown";
+      if (toolUseId) {
+        db.setHookState(`cc:tool:${rawSessionId}:${toolUseId}`, { toolName, startedAtMs: nowMs } satisfies ClaudeToolState, nowMs);
+      }
+      return { shouldBackgroundSync: false };
+    }
+
+    case "PostToolUse":
+    case "PostToolUseFailure": {
+      const sessionId = ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      const runState = db.getHookState<ClaudeRunState>(runKey);
+      if (runState) {
+        closeOpenPause(runState, nowMs);
+        pulseRun(db, runState, nowMs);
+        db.setHookState(runKey, runState, nowMs);
+      }
+      const toolUseId = typeof payload.tool_use_id === "string" && payload.tool_use_id.trim()
+        ? payload.tool_use_id.trim()
+        : randomUUID();
+      const toolKey = `cc:tool:${rawSessionId}:${toolUseId}`;
+      const prevTool = db.getHookState<ClaudeToolState>(toolKey);
+      if (prevTool) db.deleteHookState(toolKey);
+      const toolName =
+        (typeof payload.tool_name === "string" && payload.tool_name.trim()) || prevTool?.toolName || "unknown";
+      const durationMs =
+        prevTool && nowMs >= prevTool.startedAtMs ? Math.max(0, nowMs - prevTool.startedAtMs) : null;
+
+      db.insertToolCall({
+        id: `cc:${sessionId}:${toolUseId}`,
+        machine_id: cfg.machineId,
+        session_id: sessionId,
+        local_date: toLocalDate(nowMs),
+        tool_call_id: toolUseId,
+        parent_tool_call_id: null,
+        tool_name: toolName,
+        duration_ms: durationMs,
+        is_error: eventName === "PostToolUseFailure" ? 1 : 0,
+        blocked: 0,
+        created_at_ms: nowMs,
+      });
+      return { shouldBackgroundSync: false };
+    }
+
+    case "SubagentStart": {
+      const parentId = ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      const agentId = typeof payload.agent_id === "string" ? payload.agent_id.trim() : "";
+      if (agentId) {
+        ensureClaudeSession(db, cfg, `${rawSessionId}:sub:${agentId}`, cwd, nowMs, {
+          isSubagent: true,
+          parentSessionId: parentId,
+          mode: typeof payload.agent_type === "string" && payload.agent_type ? payload.agent_type : "subagent",
+        });
+      }
+      return { shouldBackgroundSync: false };
+    }
+
+    case "SubagentStop": {
+      const subTx = typeof payload.agent_transcript_path === "string" ? payload.agent_transcript_path.trim() : "";
+      const agentId = typeof payload.agent_id === "string" ? payload.agent_id.trim() : "";
+      if (subTx && existsSync(subTx)) {
+        await syncClaudeTranscript(db, cfg, subTx, {
+          sessionIdOverride: rawSessionId,
+          parentSessionIdOverride: `cc:${rawSessionId}`,
+          agentIdOverride: agentId || null,
+          includeSubagents: false,
+        });
+      }
+      return { shouldBackgroundSync: true };
+    }
+
+    case "Stop":
+    case "SessionEnd": {
+      const sessionId = ensureClaudeSession(db, cfg, rawSessionId, cwd, nowMs);
+      const runState = db.getHookState<ClaudeRunState>(runKey);
+      if (runState) {
+        closeOpenPause(runState, nowMs);
+        const endMs = Math.max(runState.startedAtMs, nowMs);
+        const slices = splitRunAcrossMidnights(runState.startedAtMs, endMs, runState.pauses);
+        db.upsertAgentRun({
+          id: runState.runId,
+          machine_id: cfg.machineId,
+          session_id: sessionId,
+          pid: null,
+          status: eventName === "SessionEnd" ? "completed" : "completed",
+          started_at_ms: runState.startedAtMs,
+          ended_at_ms: endMs,
+          last_heartbeat_ms: Math.max(runState.lastHeartbeatMs, endMs),
+          ui_wait_ms: slices.reduce((sum, s) => sum + s.uiWaitMs, 0),
+          active_ms: slices.reduce((sum, s) => sum + s.activeMs, 0),
+          updated_at_ms: endMs,
+        });
+        db.replaceRunDailySlices(runState.runId, cfg.machineId, sessionId, slices, endMs);
+        db.deleteHookState(runKey);
+      }
+
+      if (transcriptPath && existsSync(transcriptPath)) {
+        await syncClaudeTranscript(db, cfg, transcriptPath, {
+          sessionIdOverride: rawSessionId,
+          includeSubagents: true,
+        });
+      }
+
+      if (eventName === "SessionEnd") {
+        db.endSession(sessionId, nowMs);
+      }
+      return { shouldBackgroundSync: true };
+    }
+
+    default:
+      return { shouldBackgroundSync: false };
   }
 }
 

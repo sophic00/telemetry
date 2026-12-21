@@ -1,0 +1,58 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude SessionStart", "timeout": 5 }]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude UserPromptSubmit", "timeout": 5 }]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude PermissionRequest", "timeout": 5 }]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude PreToolUse", "timeout": 5 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude PostToolUse", "timeout": 5 }]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude PostToolUseFailure", "timeout": 5 }]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude SubagentStart", "timeout": 5 }]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude SubagentStop", "timeout": 5 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude Stop", "timeout": 5 }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.local/bin/agent-telemetry hook claude SessionEnd", "timeout": 5 }]
+      }
+    ]
+  }
+}
