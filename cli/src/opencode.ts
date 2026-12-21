@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TelemetryConfig } from "../../core/src/config.ts";
 import type { TelemetryDb } from "../../core/src/db.ts";
+import { loadPricingCatalog, type PricingCatalog } from "../../core/src/pricing.ts";
 import { resolveProject, type ResolvedProject } from "../../core/src/project.ts";
 import { splitRunAcrossMidnights, toLocalDate } from "../../core/src/time.ts";
 
@@ -68,6 +69,7 @@ export async function importOpenCodeSessions(
     openCodeDbPath?: string;
     full?: boolean;
     dryRun?: boolean;
+    pricing?: PricingCatalog;
   } = {},
 ): Promise<OpenCodeImportStats> {
   const ocDbPath = opts.openCodeDbPath ?? defaultOpenCodeDbPath();
@@ -123,6 +125,7 @@ export async function importOpenCodeSessions(
        ORDER BY time_created ASC`,
     );
 
+    const pricing = opts.pricing ?? loadPricingCatalog(cfg);
     const projectCache = new Map<string, ResolvedProject>();
     let maxUpdatedMs = sinceMs;
 
@@ -146,6 +149,10 @@ export async function importOpenCodeSessions(
         cacheWriteTokens: number;
         reasoningTokens: number;
         totalTokens: number;
+        costInput: number;
+        costOutput: number;
+        costCacheRead: number;
+        costCacheWrite: number;
         costTotal: number;
         costFromProvider: number;
         durationMs: number | null;
@@ -228,7 +235,6 @@ export async function importOpenCodeSessions(
           // Shared schema requires `output_tokens` to include reasoning tokens.
           const outputTokens = rawOut + reasoning;
           const totalTokens = rawIn + outputTokens + cacheRead + cacheWrite;
-          const costTotal = Math.max(0, num(data.cost));
           const modelObj = isRecord(data.model) ? data.model : null;
           const provider =
             modelObj && typeof modelObj.providerID === "string" && modelObj.providerID
@@ -245,6 +251,36 @@ export async function importOpenCodeSessions(
               ? Math.round(completedMs - createdMs)
               : null;
 
+          const providerCost = Math.max(0, num(data.cost));
+          let costInput = 0;
+          let costOutput = 0;
+          let costCacheRead = 0;
+          let costCacheWrite = 0;
+          let costTotal = providerCost;
+          let costFromProvider = providerCost > 0 ? 1 : 0;
+
+          if (costTotal === 0 && totalTokens > 0) {
+            const est = pricing.estimate(
+              provider,
+              modelId,
+              {
+                inputTokens: rawIn,
+                outputTokens,
+                cacheReadTokens: cacheRead,
+                cacheWriteTokens: cacheWrite,
+              },
+              { createdAtMs: createdMs },
+            );
+            if (est) {
+              costInput = est.costInput;
+              costOutput = est.costOutput;
+              costCacheRead = est.costCacheRead;
+              costCacheWrite = est.costCacheWrite;
+              costTotal = est.costTotal;
+              costFromProvider = 0;
+            }
+          }
+
           llmCalls.push({
             id: `oc:llm:${s.id}:${m.id}`,
             source: m.type === "compaction" ? "compaction" : "assistant",
@@ -258,8 +294,12 @@ export async function importOpenCodeSessions(
             cacheWriteTokens: cacheWrite,
             reasoningTokens: reasoning,
             totalTokens,
+            costInput,
+            costOutput,
+            costCacheRead,
+            costCacheWrite,
             costTotal,
-            costFromProvider: costTotal > 0 ? 1 : 0,
+            costFromProvider,
             durationMs,
             createdAtMs: createdMs,
           });
@@ -423,10 +463,10 @@ export async function importOpenCodeSessions(
               l.cacheWriteTokens,
               l.reasoningTokens,
               l.totalTokens,
-              0,
-              0,
-              0,
-              0,
+              l.costInput,
+              l.costOutput,
+              l.costCacheRead,
+              l.costCacheWrite,
               l.costTotal,
               l.costFromProvider,
               l.durationMs,
