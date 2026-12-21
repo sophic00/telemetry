@@ -687,6 +687,50 @@ export class TelemetryDb {
     return Boolean(row);
   }
 
+  hasLiveAgentRuns(sessionId: string, syntheticPrefix: string): boolean {
+    const escaped = syntheticPrefix.replace(/[\\%_]/g, "\\$&");
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM agent_runs
+         WHERE session_id = ?
+           AND id NOT LIKE ? ESCAPE '\\'
+         LIMIT 1`,
+      )
+      .get(sessionId, `${escaped}%`) as { found: number } | undefined;
+    return Boolean(row);
+  }
+
+  hasOtherSessionDuplicateLlmCall(
+    agent: string,
+    excludeSessionId: string,
+    createdAtMs: number,
+    modelId: string,
+    inputTokens: number,
+    outputTokens: number,
+    cacheReadTokens: number,
+  ): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM llm_calls l
+         INNER JOIN sessions s ON s.id = l.session_id
+         WHERE s.agent = ?
+           AND l.session_id != ?
+           AND l.deduped = 0
+           AND l.created_at_ms = ?
+           AND l.model_id = ?
+           AND l.input_tokens = ?
+           AND l.output_tokens = ?
+           AND l.cache_read_tokens = ?
+         LIMIT 1`,
+      )
+      .get(agent, excludeSessionId, createdAtMs, modelId, inputTokens, outputTokens, cacheReadTokens) as
+      | { found: number }
+      | undefined;
+    return Boolean(row);
+  }
+
   repriceZeroCostLlmCalls(
     estimateFn: (
       provider: string,
@@ -706,7 +750,6 @@ export class TelemetryDb {
          WHERE l.deduped = 0
            AND l.cost_total = 0
            AND s.agent IN (${placeholders})
-           AND NOT (s.agent = 'claude-code' AND s.is_subagent = 1)
          ORDER BY l.created_at_ms ASC`,
       )
       .all(...agents) as unknown as LlmCallRow[];

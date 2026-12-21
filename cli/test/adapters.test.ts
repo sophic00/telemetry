@@ -1133,22 +1133,22 @@ describe("Multi-Agent Adapters", () => {
       db.db.exec("DELETE FROM sync_dirty");
 
       const dry = db.repriceZeroCostLlmCalls((p, m, t, o) => catalog.estimate(p, m, t, o), { dryRun: true });
-      assert.equal(dry.updated, 3);
+      assert.equal(dry.updated, 4);
       const afterDry = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = 'c-ag'").get() as { cost_total: number };
       assert.equal(afterDry.cost_total, 0);
       assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 0, days: 0 });
 
       const applied = db.repriceZeroCostLlmCalls((p, m, t, o) => catalog.estimate(p, m, t, o));
-      assert.equal(applied.updated, 3);
-      assert.equal(applied.updatedRows.length, 3);
-      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 3, days: 1 });
+      assert.equal(applied.updated, 4);
+      assert.equal(applied.updatedRows.length, 4);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 4, days: 1 });
       const dirtySessions = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'session' ORDER BY entity_key").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
-      assert.deepEqual(dirtySessions, ["ag:s1", "cc:main", "oc:s1"]);
+      assert.deepEqual(dirtySessions, ["ag:s1", "cc:main", "cc:main:sub:a1", "oc:s1"]);
 
       const costOf = (id: string) => (db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get(id) as { cost_total: number }).cost_total;
       assert.ok(costOf("c-ag") > 0);
       assert.ok(costOf("c-cc-main") > 0);
-      assert.equal(costOf("c-cc-sub"), 0);
+      assert.ok(costOf("c-cc-sub") > 0);
       // Peak Thu 2x: 100k * 0.30/1M + 10k * 1.20/1M = 0.03 + 0.012 = 0.042
       assert.ok(Math.abs(costOf("c-oc-go") - 0.042) < 1e-9, `expected 0.042, got ${costOf("c-oc-go")}`);
       assert.equal(costOf("c-oc-free"), 0);
