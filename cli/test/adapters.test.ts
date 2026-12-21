@@ -411,9 +411,11 @@ describe("Multi-Agent Adapters", () => {
       const agRoot = join(dir, "antigravity");
       const logsDir1 = join(agRoot, "brain", "conv-live", ".system_generated", "logs");
       const logsDir2 = join(agRoot, "brain", "conv-hist", ".system_generated", "logs");
+      const logsDir3 = join(agRoot, "brain", "conv-dup", ".system_generated", "logs");
       mkdirSync(projDir, { recursive: true });
       mkdirSync(logsDir1, { recursive: true });
       mkdirSync(logsDir2, { recursive: true });
+      mkdirSync(logsDir3, { recursive: true });
 
       const summariesPath = join(agRoot, "conversation_summaries.db");
       const sumDb = new DatabaseSync(summariesPath);
@@ -435,12 +437,16 @@ describe("Multi-Agent Adapters", () => {
       sumDb
         .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)")
         .run("conv-hist", "Historical child", JSON.stringify([`file://${projDir}`]), "");
+      sumDb
+        .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)")
+        .run("conv-dup", "Duplicated chat", JSON.stringify([`file://${projDir}`]), "");
       sumDb.prepare("INSERT INTO conversation_parents VALUES (?, ?)").run("conv-hist", "conv-live");
       sumDb.close();
 
       const t0 = new Date(2026, 11, 20, 12, 0, 0, 0).getTime();
       const liveTx = join(logsDir1, "transcript.jsonl");
       const histTx = join(logsDir2, "transcript.jsonl");
+      const dupTx = join(logsDir3, "transcript.jsonl");
 
       writeJsonl(liveTx, [
         { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Hello", created_at: new Date(t0).toISOString() },
@@ -465,6 +471,16 @@ describe("Multi-Agent Adapters", () => {
           cache_read_tokens: 0,
           created_at: new Date(t0 + 3_000).toISOString(),
         },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 3,
+          status: "CANCELED",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_read_tokens: 0,
+          created_at: new Date(t0 + 4_000).toISOString(),
+        },
       ]);
 
       writeJsonl(histTx, [
@@ -479,6 +495,31 @@ describe("Multi-Agent Adapters", () => {
           cache_read_tokens: 0,
           tool_calls: [{ name: "read_file", args: {} }],
           created_at: new Date(t0 + 12_000).toISOString(),
+        },
+      ]);
+
+      // conv-dup copies conv-live step 1 (exact created_at, model, tokens) and adds 1 unique step.
+      writeJsonl(dupTx, [
+        { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Hello", created_at: new Date(t0).toISOString() },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 1000,
+          output_tokens: 200,
+          cache_read_tokens: 500,
+          created_at: new Date(t0 + 2_000).toISOString(),
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          status: "DONE",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 500,
+          output_tokens: 100,
+          cache_read_tokens: 0,
+          created_at: new Date(t0 + 20_000).toISOString(),
         },
       ]);
 
@@ -533,7 +574,7 @@ describe("Multi-Agent Adapters", () => {
       assert.deepEqual(stop.stdout, { decision: "allow" });
       assert.equal(stop.shouldBackgroundSync, true);
 
-      // Force backfill on conv-live + conv-hist: conv-live must NOT double-count transcript tool_calls.
+      // Force backfill on conv-live + conv-hist + conv-dup: no tool double-count & conv-dup step 1 skipped.
       await importAntigravitySessions(db, cfg, { antigravityDir: agRoot, force: true });
 
       const tools = getToolsBreakdown(db);
@@ -548,25 +589,30 @@ describe("Multi-Agent Adapters", () => {
       assert.ok(neon);
       assert.equal(neon.provider, "google");
       assert.equal(neon.thinkingLevels, "xhigh");
-      assert.equal(neon.calls, 1); // RUNNING step excluded
+      assert.equal(neon.calls, 3); // conv-live step 1 (DONE) + step 3 (CANCELED) + conv-dup step 2 (RUNNING & dup step 1 excluded)
 
       const opus = models.find((m) => m.modelId === "claude-opus-5-5");
       assert.ok(opus);
       assert.equal(opus.provider, "anthropic");
       assert.equal(opus.thinkingLevels, "medium");
 
-      // Both Antigravity calls must be priced from API rates with cost_from_provider = 0.
+      // All Antigravity calls must be priced from API rates with cost_from_provider = 0.
       const agCostRows = db.db
-        .prepare("SELECT model_id, cost_total, cost_from_provider FROM llm_calls WHERE session_id IN ('ag:conv-live', 'ag:conv-hist')")
-        .all() as Array<{ model_id: string; cost_total: number; cost_from_provider: number }>;
-      assert.equal(agCostRows.length, 2);
+        .prepare("SELECT id, model_id, cost_total, cost_from_provider FROM llm_calls WHERE session_id IN ('ag:conv-live', 'ag:conv-hist', 'ag:conv-dup')")
+        .all() as Array<{ id: string; model_id: string; cost_total: number; cost_from_provider: number }>;
+      assert.equal(agCostRows.length, 4);
       for (const r of agCostRows) {
         assert.equal(r.cost_from_provider, 0);
         assert.ok(r.cost_total > 0, `expected positive cost for ${r.model_id}`);
       }
-      // gemini-4-neon: 1000*3 + 200*15 + 500*0.15 = 6075 / 1e6 = 0.006075
-      const neonRow = agCostRows.find((r) => r.model_id === "gemini-4-neon")!;
+      // gemini-4-neon step 1: 1000*3 + 200*15 + 500*0.15 = 6075 / 1e6 = 0.006075
+      const neonRow = agCostRows.find((r) => r.id === "ag:llm:conv-live:1")!;
       assert.ok(Math.abs(neonRow.cost_total - 0.006075) < 1e-9);
+      // gemini-4-neon step 3 (CANCELED): 100*3 + 50*15 = 1050 / 1e6 = 0.00105
+      const canceledRow = agCostRows.find((r) => r.id === "ag:llm:conv-live:3")!;
+      assert.ok(Math.abs(canceledRow.cost_total - 0.00105) < 1e-9);
+      // conv-dup step 1 must NOT exist.
+      assert.equal(agCostRows.find((r) => r.id === "ag:llm:conv-dup:1"), undefined);
       // claude-opus-5-5: 400*4 + 100*20 = 3600 / 1e6 = 0.0036
       const opusRow = agCostRows.find((r) => r.model_id === "claude-opus-5-5")!;
       assert.ok(Math.abs(opusRow.cost_total - 0.0036) < 1e-9);

@@ -268,17 +268,22 @@ export async function syncAntigravityTranscript(
       return;
     }
 
-    if (obj.type === "PLANNER_RESPONSE" && obj.status === "DONE") {
+    if (obj.type === "PLANNER_RESPONSE") {
+      const inputTokens = Math.max(0, Math.round(typeof obj.input_tokens === "number" ? obj.input_tokens : 0));
+      const outputTokens = Math.max(0, Math.round(typeof obj.output_tokens === "number" ? obj.output_tokens : 0));
+      const cacheReadTokens = Math.max(
+        0,
+        Math.round(typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens : 0),
+      );
+      const totalTokens = inputTokens + outputTokens + cacheReadTokens;
+      const isTerminal =
+        obj.status === "DONE" ||
+        ((obj.status === "CANCELED" || obj.status === "ERROR") && totalTokens > 0);
+      if (!isTerminal) return;
+
       if (typeof obj.model === "string") {
         const norm = normalizeModelInfo(obj.model);
         if (norm) {
-          const inputTokens = Math.max(0, Math.round(typeof obj.input_tokens === "number" ? obj.input_tokens : 0));
-          const outputTokens = Math.max(0, Math.round(typeof obj.output_tokens === "number" ? obj.output_tokens : 0));
-          const cacheReadTokens = Math.max(
-            0,
-            Math.round(typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens : 0),
-          );
-          const totalTokens = inputTokens + outputTokens + cacheReadTokens;
           llmCalls.push({
             stepIdx: stepIdx >= 0 ? stepIdx : llmCalls.length,
             provider: norm.provider,
@@ -294,7 +299,7 @@ export async function syncAntigravityTranscript(
         }
       }
 
-      if (opts.includeTranscriptTools && Array.isArray(obj.tool_calls)) {
+      if (obj.status === "DONE" && opts.includeTranscriptTools && Array.isArray(obj.tool_calls)) {
         for (let idx = 0; idx < obj.tool_calls.length; idx++) {
           const tc = obj.tool_calls[idx];
           if (!isRecord(tc)) continue;
@@ -347,6 +352,7 @@ export async function syncAntigravityTranscript(
   db.db.exec("BEGIN IMMEDIATE");
   try {
     const dirtyDates = new Set<string>();
+    const replaceDates = new Set<string>();
 
     db.upsertProject({
       id: project.id,
@@ -401,6 +407,28 @@ export async function syncAntigravityTranscript(
     }
 
     for (const l of llmCalls) {
+      const llmRowId = `ag:llm:${conversationId}:${l.stepIdx}`;
+      if (
+        l.totalTokens > 0 &&
+        db.hasOtherSessionDuplicateLlmCall(
+          "antigravity",
+          agSessionId,
+          l.ts,
+          l.modelId,
+          l.inputTokens,
+          l.outputTokens,
+          l.cacheReadTokens,
+        )
+      ) {
+        if (opts.force) {
+          for (const row of db.db
+            .prepare("DELETE FROM llm_calls WHERE id = ? RETURNING local_date")
+            .all(llmRowId) as Array<{ local_date: string }>) {
+            replaceDates.add(row.local_date);
+          }
+        }
+        continue;
+      }
       const est = pricing.estimate(l.provider, l.modelId, {
         inputTokens: l.inputTokens,
         outputTokens: l.outputTokens,
@@ -420,7 +448,7 @@ export async function syncAntigravityTranscript(
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          `ag:llm:${conversationId}:${l.stepIdx}`,
+          llmRowId,
           cfg.machineId,
           agSessionId,
           localDate,
@@ -517,10 +545,15 @@ export async function syncAntigravityTranscript(
     }
 
     const nowMs = Date.now();
-    for (const d of dirtyDates) {
-      db.markDirty("day", d, nowMs);
+    for (const d of replaceDates) {
+      db.markDirty("day", d, nowMs, true);
     }
-    if (dirtyDates.size > 0) {
+    for (const d of dirtyDates) {
+      if (!replaceDates.has(d)) {
+        db.markDirty("day", d, nowMs, false);
+      }
+    }
+    if (dirtyDates.size > 0 || replaceDates.size > 0) {
       db.markDirty("session", agSessionId, nowMs);
     }
 
@@ -816,11 +849,35 @@ export async function importAntigravitySessions(
   const pricing = loadPricingCatalog(cfg);
 
   const entries = readdirSync(brainDir, { withFileTypes: true });
+  const candidates: Array<{ convId: string; txPath: string; firstTs: number }> = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const convId = entry.name;
     const txPath = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
     if (!existsSync(txPath)) continue;
+    let firstTs = 0;
+    let linesRead = 0;
+    await readJsonlFile(txPath, (line) => {
+      linesRead += 1;
+      try {
+        const obj = JSON.parse(line) as unknown;
+        if (isRecord(obj)) {
+          const ts = parseTs(obj.created_at, 0);
+          if (ts > 0) firstTs = ts;
+        }
+      } catch {}
+      if (firstTs > 0 || linesRead >= 10) return false;
+    });
+    if (firstTs === 0) {
+      try {
+        firstTs = Math.round(statSync(txPath).mtimeMs);
+      } catch {}
+    }
+    candidates.push({ convId, txPath, firstTs });
+  }
+  candidates.sort((a, b) => a.firstTs - b.firstTs || a.convId.localeCompare(b.convId));
+
+  for (const { convId, txPath } of candidates) {
     const meta = summaries.get(convId);
     try {
       const s = await syncAntigravityTranscript(db, cfg, convId, txPath, {
