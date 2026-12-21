@@ -917,6 +917,8 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
                    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
                 )
                 .run(runId, s.localDate, options.machineId, sessionId, s.activeMs, s.uiWaitMs, r.endMs);
+              db.markDirty("day", s.localDate, r.endMs);
+              db.markDirty("session", sessionId, r.endMs);
             }
             stats.slicesInserted += slices.length;
           }

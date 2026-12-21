@@ -206,8 +206,11 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
             `  Rows    : ${fmtInt(st.counts.projects)} projects · ${fmtInt(st.counts.sessions)} sessions · ${fmtInt(st.counts.prompts)} prompts · ${fmtInt(st.counts.llmCalls)} LLM calls · ${fmtInt(st.counts.toolCalls)} tools`,
             `  Runs    : ${fmtInt(st.counts.runs)} total (${fmtInt(st.counts.runningRuns)} running · ${fmtInt(st.counts.crashedRuns)} recovered)`,
             `  CF Sync : ${syncDesc}`,
-            `  Pending : ${fmtInt(st.sync.pendingTotal)} rows · last sync ${lastSync}`,
+            `  Pending : ${fmtInt(st.sync.pendingTotal)} dirty (${fmtInt(st.sync.pendingByTable.projects)} proj · ${fmtInt(st.sync.pendingByTable.sessions)} sess · ${fmtInt(st.sync.pendingByTable.days)} days) · last sync ${lastSync}`,
           ];
+          if (st.sync.nextRetryAtMs > Date.now()) {
+            lines.push(`  Backoff : next auto-retry ${new Date(st.sync.nextRetryAtMs).toISOString()} (${st.sync.consecutiveFailures} fail)`);
+          }
           if (st.sync.lastError) {
             lines.push(`  Last Err: ${st.sync.lastError}`);
           }
@@ -232,7 +235,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
             ctx.ui.notify("Cloudflare D1 is already up to date.", "info");
             return;
           }
-          ctx.ui.notify(`Synced ${fmtInt(res.rowsSent)} rows in ${res.batches} batch(es) to Cloudflare D1.`, "info");
+          ctx.ui.notify(`Synced ${fmtInt(res.rowsSent)} rollup row(s) in ${res.batches} batch(es) to Cloudflare D1.`, "info");
           return;
         }
 

@@ -144,10 +144,12 @@ class MockPiHarness {
 }
 
 describe("Pi Telemetry Extension", () => {
-  it("keeps shared SQLite schema identical to D1 migrations 0001 + 0002", () => {
+  it("keeps local schema matching 0001+0002 and D1 rollup migration 0003 PRAGMA-free", () => {
     const mig1 = readFileSync(new URL("../../app/migrations/0001_initial.sql", import.meta.url), "utf8");
     const mig2 = readFileSync(new URL("../../app/migrations/0002_add_agent.sql", import.meta.url), "utf8");
-    assert.doesNotMatch(SHARED_SCHEMA_SQL, /\bPRAGMA\b/i);
+    const mig3 = readFileSync(new URL("../../app/migrations/0003_rollups.sql", import.meta.url), "utf8");
+    assert.doesNotMatch(SHARED_SCHEMA_SQL.replace(/--.*$/gm, ""), /\bPRAGMA\b/i);
+    assert.doesNotMatch(mig3.replace(/--.*$/gm, ""), /\bPRAGMA\b/i);
 
     const inspectSchema = (sqls: string[]) => {
       const db = new DatabaseSync(":memory:");
@@ -179,9 +181,19 @@ describe("Pi Telemetry Extension", () => {
     };
 
     assert.deepEqual(inspectSchema([SHARED_SCHEMA_SQL]), inspectSchema([mig1, mig2]));
+    const d1Schema = inspectSchema([mig1, mig2, mig3]);
+    assert.deepEqual(Object.keys(d1Schema.cols).sort(), [
+      "daily_model_stats",
+      "daily_stats",
+      "daily_tool_stats",
+      "projects",
+      "session_days",
+      "sessions",
+      "sync_meta",
+    ]);
   });
 
-  it("migrates v1 SQLite database to v2 and drains parent tables before child tables during sync", () => {
+  it("migrates v1 SQLite database through v2 and v3, populates sync_dirty, and drains projects -> sessions -> days", () => {
     const dir = makeTempDir();
     try {
       const dbPath = join(dir, "legacy-v1.sqlite");
@@ -201,19 +213,21 @@ describe("Pi Telemetry Extension", () => {
       legacy.prepare("INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)").run(1000);
       legacy.prepare("INSERT INTO projects (id, machine_id, name, root_path, created_at_ms, updated_at_ms) VALUES ('p0', 'm1', 'proj', '/tmp/p', 1000, 1000)").run();
       legacy.prepare("INSERT INTO sessions (id, machine_id, project_id, mode, started_at_ms, updated_at_ms) VALUES ('s0', 'm1', 'p0', 'tui', 1000, 1000)").run();
+      legacy.prepare("INSERT INTO prompts (id, machine_id, session_id, local_date, source, delivery_mode, char_count, image_count, created_at_ms) VALUES ('pr0', 'm1', 's0', '2026-12-20', 'interactive', 'normal', 5, 0, 1000)").run();
       legacy.close();
 
       const db = new TelemetryDb(dbPath);
       const sessRow = db.db.prepare("SELECT agent FROM sessions WHERE id = 's0'").get() as { agent: string };
       assert.equal(sessRow.agent, "pi");
       const versions = (db.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>).map((r) => r.version);
-      assert.deepEqual(versions, [1, 2]);
+      assert.deepEqual(versions, [1, 2, 3]);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 1, sessions: 1, days: 1 });
       db.setHookState("test:k", { ok: true }, 2000);
       assert.deepEqual(db.getHookState("test:k"), { ok: true });
       db.setImporterCursor("imp:k", { pos: 42 }, 2000);
       assert.deepEqual(db.getImporterCursor("imp:k"), { pos: 42 });
 
-      // Add 3 projects + 3 sessions + 3 prompts; with limitPerTable=2, projects must drain first.
+      // Add 3 projects + 3 sessions + 3 prompts; with limit=2, projects must drain first, then sessions, then days.
       for (let i = 1; i <= 3; i++) {
         db.upsertProject({
           id: `p${i}`,
@@ -253,47 +267,30 @@ describe("Pi Telemetry Extension", () => {
       }
 
       const b1 = db.getPendingSyncBatch(2);
+      assert.equal(b1.payload.version, 2);
       assert.equal(b1.payload.projects.length, 2);
       assert.equal(b1.payload.sessions.length, 0);
-      assert.equal(b1.payload.prompts.length, 0);
-      db.advanceSyncCursors(b1.cursors, 3000);
+      assert.equal(b1.payload.daily_stats.length, 0);
+      db.clearSyncedDirty(b1.acked, 3000);
 
       const b2 = db.getPendingSyncBatch(2);
       assert.equal(b2.payload.projects.length, 2);
-      assert.equal(b2.payload.sessions.length, 0);
-      db.advanceSyncCursors(b2.cursors, 3001);
+      assert.equal(b2.payload.sessions.length, 2);
+      assert.equal(b2.payload.daily_stats.length, 0);
+      db.clearSyncedDirty(b2.acked, 3001);
 
       const b3 = db.getPendingSyncBatch(2);
       assert.equal(b3.payload.projects.length, 0);
       assert.equal(b3.payload.sessions.length, 2);
-      assert.equal(b3.payload.prompts.length, 0);
-      db.advanceSyncCursors(b3.cursors, 3002);
+      assert.equal(b3.payload.daily_stats.length, 4); // 1 row on 2026-12-20 + 3 rows on 2026-12-21
+      // Simulate concurrent update to day 2026-12-21 while b3 is in flight: dirty_ver increases, so clearSyncedDirty must keep it!
+      db.markDirty("day", "2026-12-21", 3005);
+      db.clearSyncedDirty(b3.acked, 3002);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 0, days: 1 });
 
-      const b4 = db.getPendingSyncBatch(2);
-      assert.equal(b4.payload.sessions.length, 2);
-      assert.equal(b4.payload.prompts.length, 0);
-      db.advanceSyncCursors(b4.cursors, 3003);
-
-      const b5 = db.getPendingSyncBatch(2);
-      assert.equal(b5.payload.prompts.length, 2);
-
-      // Rewind sync cursor when an older out-of-order row arrives; ignore newer timestamps.
-      db.advanceSyncCursors({ prompts: { cursorMs: 5000, cursorId: "z" } }, 4000);
-      db.rewindSyncCursor("prompts", 6000);
-      let promptState = db.getSyncStates().find((s) => s.table_name === "prompts")!;
-      assert.equal(promptState.cursor_ms, 5000);
-      assert.equal(promptState.cursor_id, "z");
-
-      db.rewindSyncCursor("prompts", 2002);
-      promptState = db.getSyncStates().find((s) => s.table_name === "prompts")!;
-      assert.equal(promptState.cursor_ms, 2001);
-      assert.equal(promptState.cursor_id, "");
-
-      db.resetAllSyncCursors();
-      for (const s of db.getSyncStates()) {
-        assert.equal(s.cursor_ms, 0);
-        assert.equal(s.cursor_id, "");
-      }
+      // Mark all dirty forces full replacement resync.
+      db.markAllDirtyForSync(4000);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 4, sessions: 4, days: 2 });
 
       db.close();
     } finally {
@@ -822,13 +819,14 @@ describe("Pi Telemetry Extension", () => {
     }
   });
 
-  it("syncs pending rows to Cloudflare ingest endpoint and advances cursors only on 2xx", async () => {
+  it("syncs dirty v2 rollups, respects backoff, and rejects legacy v1 ingest responses", async () => {
     const dir = makeTempDir();
     const now = Date.now();
     try {
       const harness = new MockPiHarness();
       const receivedBatches: any[] = [];
-      let failNext = true;
+      let mode: "503" | "legacy" | "ok" = "503";
+      let httpCalls = 0;
 
       const collector = new TelemetryCollector({
         loadConfigFn: () =>
@@ -836,16 +834,20 @@ describe("Pi Telemetry Extension", () => {
             syncEnabled: true,
             syncUrl: "https://telemetry.example.workers.dev",
             syncToken: "secret-token",
-            syncBatchSize: 1,
+            syncBatchSize: 10,
           }),
         nowFn: () => now,
         fetchImpl: async (_url, init) => {
+          httpCalls += 1;
           assert.equal((init?.headers as Record<string, string>)?.Authorization, "Bearer secret-token");
-          if (failNext) {
+          if (mode === "503") {
             return new Response("upstream error", { status: 503 });
           }
+          if (mode === "legacy") {
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
           receivedBatches.push(JSON.parse(String(init?.body)));
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, version: 2 }), { status: 200 });
         },
       });
       collector.attach(harness.api);
@@ -859,18 +861,39 @@ describe("Pi Telemetry Extension", () => {
         ctx,
       );
 
-      // First attempt fails with 503 -> cursors must NOT advance.
+      // First attempt fails with 503 -> dirty rows remain and backoff is set.
       const errRes = await collector.getSyncer().syncNow();
       assert.equal(errRes.status, "error");
+      assert.equal(httpCalls, 1);
       assert.equal(receivedBatches.length, 0);
 
-      // Second attempt succeeds -> cursors advance across all rows.
-      failNext = false;
+      // Background call during backoff skips HTTP.
+      const backoffRes = await collector.getSyncer().syncNow(10, { respectBackoff: true });
+      assert.equal(backoffRes.status, "backoff");
+      assert.equal(httpCalls, 1);
+
+      // Forced call against legacy Worker without version: 2 must fail and preserve sync_dirty.
+      mode = "legacy";
+      const legacyRes = await collector.getSyncer().syncNow();
+      assert.equal(legacyRes.status, "error");
+      assert.match(legacyRes.error ?? "", /rollup ingest v2/i);
+      assert.deepEqual(collector.getDb()!.countPendingSyncRows(), { projects: 1, sessions: 1, days: 1 });
+
+      // Forced call against v2 Worker succeeds -> emits rollup payload and clears sync_dirty.
+      mode = "ok";
       const okRes = await collector.getSyncer().syncNow();
       assert.equal(okRes.status, "synced");
-      assert.ok(okRes.rowsSent >= 3); // project + session + prompt
+      assert.equal(receivedBatches.length, 1);
+      assert.equal(receivedBatches[0].version, 2);
+      assert.equal(receivedBatches[0].projects.length, 1);
+      assert.equal(receivedBatches[0].sessions.length, 1);
+      assert.equal(receivedBatches[0].sessions[0].prompts_count, 1);
+      assert.equal(receivedBatches[0].daily_stats.length, 1);
+      assert.equal(receivedBatches[0].daily_stats[0].prompts, 1);
+      assert.equal(receivedBatches[0].session_days.length, 1);
+      assert.deepEqual(collector.getDb()!.countPendingSyncRows(), { projects: 0, sessions: 0, days: 0 });
 
-      // Third attempt reports up_to_date.
+      // Next attempt reports up_to_date.
       const upToDate = await collector.getSyncer().syncNow();
       assert.equal(upToDate.status, "up_to_date");
 

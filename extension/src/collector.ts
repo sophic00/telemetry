@@ -771,7 +771,7 @@ export class TelemetryCollector {
         const now = this.nowFn();
         this.syncUsageEntries(ctx);
         this.finalizeRun(event.aborted ? "aborted" : "completed", now);
-        void this.syncer.syncNow().catch(() => {});
+        void this.syncer.syncNow(10, { respectBackoff: true }).catch(() => {});
       }),
     );
 
@@ -782,7 +782,7 @@ export class TelemetryCollector {
           this.syncUsageEntries(ctx);
           this.finalizeRun("interrupted", now);
           this.db.endSession(this.sessionId, now);
-          await this.syncer.syncNow();
+          await this.syncer.syncNow(10, { respectBackoff: true });
         }
       } catch {
         // Never fail Pi shutdown.
