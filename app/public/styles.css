@@ -1,16 +1,31 @@
 :root {
-  --bg-canvas: #f3f5f7;
-  --bg-panel: #ffffff;
-  --bg-subtle: #eaeff4;
-  --border: #d5dee7;
-  --ink: #111820;
-  --ink-muted: #52606d;
-  --accent-cobalt: #0f5c9e;
-  --accent-pine: #1d7a5f;
-  --accent-amber: #b45309;
-  --accent-crimson: #b42318;
+  color-scheme: light dark;
+  --bg-canvas: light-dark(#f3f5f7, #0d1218);
+  --bg-panel: light-dark(#ffffff, #131a23);
+  --bg-subtle: light-dark(#eaeff4, #1b2430);
+  --border: light-dark(#d5dee7, #263241);
+  --ink: light-dark(#111820, #e6edf4);
+  --ink-muted: light-dark(#52606d, #8f9fb1);
+  --active-bg: light-dark(#111820, #dde6f0);
+  --active-ink: light-dark(#ffffff, #0d1218);
+  --accent-cobalt: light-dark(#0f5c9e, #5ca8eb);
+  --accent-pine: light-dark(#1d7a5f, #46b894);
+  --accent-amber: light-dark(#b45309, #e59a3e);
+  --accent-crimson: light-dark(#b42318, #f0746c);
+  --danger-bg: light-dark(#fdf4f3, #2c1618);
+  --danger-border: light-dark(#f3c4c0, #5f2a2e);
+  --chart-grid: light-dark(#e4eaf0, #222d3b);
+  --chart-prompts: light-dark(#111820, #a9bbd0);
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
 }
 
 *,
@@ -129,8 +144,8 @@ body {
 }
 
 .seg-btn.active {
-  background: var(--ink);
-  color: #ffffff;
+  background: var(--active-bg);
+  color: var(--active-ink);
 }
 
 .select-input,
@@ -146,6 +161,15 @@ body {
   padding: 0 10px;
 }
 
+.select-input option {
+  background: var(--bg-panel);
+  color: var(--ink);
+}
+
+.text-input::placeholder {
+  color: var(--ink-muted);
+}
+
 .action-btn {
   font-weight: 500;
   cursor: pointer;
@@ -153,6 +177,38 @@ body {
 
 .action-btn:hover {
   background: var(--bg-subtle);
+}
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+  color: var(--ink-muted);
+}
+
+.theme-toggle:hover {
+  color: var(--ink);
+}
+
+.icon-sun,
+:root[data-theme="dark"] .icon-moon {
+  display: none;
+}
+
+:root[data-theme="dark"] .icon-sun {
+  display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .icon-moon {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .icon-sun {
+    display: block;
+  }
 }
 
 .seg-btn:focus-visible,
@@ -184,8 +240,8 @@ body {
 }
 
 .error-banner {
-  border-color: #f3c4c0;
-  background: #fdf4f3;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
   color: var(--accent-crimson);
 }
 
@@ -288,6 +344,17 @@ body {
   height: auto;
 }
 
+.chart-grid-line {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.chart-axis-label {
+  fill: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 .bar-rect {
   transition: opacity 120ms ease;
 }
@@ -373,8 +440,8 @@ tr:last-child td {
 }
 
 .badge-warn {
-  border-color: #f3c4c0;
-  background: #fdf4f3;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
   color: var(--accent-crimson);
 }
 
@@ -396,10 +463,14 @@ tr:last-child td {
   cursor: pointer;
 }
 
+.tab-btn:hover {
+  color: var(--ink);
+}
+
 .tab-btn.active {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: #ffffff;
+  background: var(--active-bg);
+  border-color: var(--active-bg);
+  color: var(--active-ink);
 }
 
 .empty-state {

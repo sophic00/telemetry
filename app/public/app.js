@@ -11,11 +11,26 @@ const state = {
   sessions: [],
 };
 
+const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function isDarkTheme() {
+  const theme = document.documentElement.dataset.theme;
+  return theme ? theme === "dark" : colorSchemeQuery.matches;
+}
+
+function syncThemeUI() {
+  const isDark = isDarkTheme();
+  const btn = document.getElementById("theme-toggle");
+  btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+  btn.title = isDark ? "Switch to light mode" : "Switch to dark mode";
+  document.querySelector('meta[name="theme-color"]').content = isDark ? "#0d1218" : "#f3f5f7";
+}
+
 const METRIC_META = {
-  costTotal: { label: "Cost", color: "#B45309", format: fmtCost },
-  totalTokens: { label: "Tokens", color: "#0F5C9E", format: fmtTokens },
-  activeMs: { label: "Agent hours", color: "#1D7A5F", format: fmtHours },
-  prompts: { label: "Prompts", color: "#111820", format: fmtInt },
+  costTotal: { label: "Cost", color: "var(--accent-amber)", format: fmtCost },
+  totalTokens: { label: "Tokens", color: "var(--accent-cobalt)", format: fmtTokens },
+  activeMs: { label: "Agent hours", color: "var(--accent-pine)", format: fmtHours },
+  prompts: { label: "Prompts", color: "var(--chart-prompts)", format: fmtInt },
 };
 
 function fmtInt(n) {
@@ -169,8 +184,8 @@ function renderChart() {
       const y = pad.top + plotH - ratio * plotH;
       const valLabel = meta.format(safeMax * ratio);
       return `
-        <line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${width - pad.right}" y2="${y.toFixed(1)}" stroke="#E4EAF0" stroke-width="1" />
-        <text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#52606D" font-family="IBM Plex Mono, monospace" font-size="11">${escapeHtml(valLabel)}</text>
+        <line class="chart-grid-line" x1="${pad.left}" y1="${y.toFixed(1)}" x2="${width - pad.right}" y2="${y.toFixed(1)}" />
+        <text class="chart-axis-label" x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end">${escapeHtml(valLabel)}</text>
       `;
     })
     .join("");
@@ -194,10 +209,10 @@ function renderChart() {
       return `
         <g class="bar-hit" tabindex="0" data-idx="${idx}" aria-label="${escapeHtml(day.localDate)}: ${escapeHtml(meta.format(val))}">
           <rect x="${(pad.left + idx * slotW).toFixed(1)}" y="${pad.top}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" />
-          <rect class="bar-rect" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${meta.color}" />
+          <rect class="bar-rect" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" style="fill: ${meta.color}" />
           ${
             showLabel
-              ? `<text x="${adjustedLabelX.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" fill="#52606D" font-family="IBM Plex Mono, monospace" font-size="11">${escapeHtml(fmtDateShort(day.localDate))}</text>`
+              ? `<text class="chart-axis-label" x="${adjustedLabelX.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}">${escapeHtml(fmtDateShort(day.localDate))}</text>`
               : ""
           }
         </g>
@@ -443,4 +458,18 @@ window.addEventListener("resize", () => {
   }, 120);
 });
 
+document.getElementById("theme-toggle").addEventListener("click", () => {
+  const next = isDarkTheme() ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem("telemetry_dashboard_theme", next);
+  } catch {}
+  syncThemeUI();
+});
+
+colorSchemeQuery.addEventListener("change", () => {
+  if (!document.documentElement.dataset.theme) syncThemeUI();
+});
+
+syncThemeUI();
 void loadAll();
