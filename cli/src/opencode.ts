@@ -26,6 +26,8 @@ interface OpenCodeCursor {
 interface OpenCodeSessionRow {
   id: string;
   parent_id: string | null;
+  fork_session_id: string | null;
+  fork_boundary: string | null;
   directory: string;
   title: string | null;
   agent: string | null;
@@ -60,6 +62,33 @@ function num(v: unknown): number {
 
 function defaultOpenCodeDbPath(): string {
   return join(homedir(), ".local", "share", "opencode", "opencode.db");
+}
+
+function resolveForkCutoff(
+  s: OpenCodeSessionRow,
+  selectMessageSeq: ReturnType<DatabaseSync["prepare"]>,
+): { kind: "none" } | { kind: "seq"; seq: number; inclusive: boolean } | { kind: "time"; createdBeforeMs: number } {
+  if (!s.fork_session_id) return { kind: "none" };
+  if (s.fork_boundary) {
+    try {
+      const parsed = JSON.parse(s.fork_boundary) as unknown;
+      if (isRecord(parsed) && typeof parsed.messageID === "string" && parsed.messageID.trim()) {
+        const boundaryRow = selectMessageSeq.get(s.fork_session_id, parsed.messageID.trim()) as
+          | { seq: number }
+          | undefined;
+        if (boundaryRow && typeof boundaryRow.seq === "number" && Number.isFinite(boundaryRow.seq)) {
+          return {
+            kind: "seq",
+            seq: boundaryRow.seq,
+            inclusive: parsed.type !== "before",
+          };
+        }
+      }
+    } catch {
+      // Fall back to fork creation timestamp below.
+    }
+  }
+  return { kind: "time", createdBeforeMs: s.time_created };
 }
 
 export async function importOpenCodeSessions(
@@ -100,9 +129,16 @@ export async function importOpenCodeSessions(
       return stats;
     }
 
+    const sessionCols = new Set(
+      (ro.prepare("PRAGMA table_info(session_v2)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const forkSessionCol = sessionCols.has("fork_session_id") ? "fork_session_id" : "NULL AS fork_session_id";
+    const forkBoundaryCol = sessionCols.has("fork_boundary") ? "fork_boundary" : "NULL AS fork_boundary";
+
     const sessions = ro
       .prepare(
-        `SELECT id, parent_id, directory, title, agent, time_created, time_updated, time_idle
+        `SELECT id, parent_id, ${forkSessionCol}, ${forkBoundaryCol},
+                directory, title, agent, time_created, time_updated, time_idle
          FROM session_v2
          WHERE time_updated >= ?
          ORDER BY (parent_id IS NOT NULL) ASC, time_created ASC`,
@@ -117,6 +153,9 @@ export async function importOpenCodeSessions(
        FROM session_message
        WHERE session_id = ?
        ORDER BY seq ASC, time_created ASC`,
+    );
+    const selectMessageSeq = ro.prepare(
+      `SELECT seq FROM session_message WHERE session_id = ? AND id = ? LIMIT 1`,
     );
     const selectToolParts = ro.prepare(
       `SELECT message_id, ordinal, call_id, time_created, data
@@ -134,6 +173,25 @@ export async function importOpenCodeSessions(
 
       const messages = selectMessages.all(s.id) as unknown as OpenCodeMessageRow[];
       const toolParts = selectToolParts.all(s.id) as unknown as OpenCodeToolPartRow[];
+      const forkCutoff = resolveForkCutoff(s, selectMessageSeq);
+
+      const skippedForkMessageIds = new Set<string>();
+      const ownMessages: OpenCodeMessageRow[] = [];
+      for (const m of messages) {
+        const isCopiedForkAncestor =
+          forkCutoff.kind === "seq"
+            ? forkCutoff.inclusive
+              ? m.seq <= forkCutoff.seq
+              : m.seq < forkCutoff.seq
+            : forkCutoff.kind === "time"
+              ? m.time_created < forkCutoff.createdBeforeMs
+              : false;
+        if (isCopiedForkAncestor) {
+          skippedForkMessageIds.add(m.id);
+          continue;
+        }
+        ownMessages.push(m);
+      }
 
       const prompts: Array<{ id: string; charCount: number; imageCount: number; ts: number }> = [];
       const llmCalls: Array<{
@@ -178,7 +236,7 @@ export async function importOpenCodeSessions(
         curRunEnd = null;
       };
 
-      for (const m of messages) {
+      for (const m of ownMessages) {
         let data: Record<string, unknown> = {};
         try {
           const parsed = JSON.parse(m.data) as unknown;
@@ -322,7 +380,19 @@ export async function importOpenCodeSessions(
         createdAtMs: number;
       }> = [];
 
+      const skippedForkToolIds: string[] = [];
+
       for (const tp of toolParts) {
+        const toolCallId = tp.call_id && tp.call_id.trim() ? tp.call_id.trim() : `${tp.message_id}:${tp.ordinal}`;
+        const toolRowId = `oc:${s.id}:${toolCallId}`;
+        if (
+          skippedForkMessageIds.has(tp.message_id) ||
+          (forkCutoff.kind === "time" && tp.time_created < forkCutoff.createdBeforeMs)
+        ) {
+          skippedForkToolIds.push(toolRowId);
+          continue;
+        }
+
         let data: Record<string, unknown> = {};
         try {
           const parsed = JSON.parse(tp.data) as unknown;
@@ -342,11 +412,10 @@ export async function importOpenCodeSessions(
           timeObj && typeof timeObj.completed === "number" && completedMs >= ranMs
             ? Math.round(completedMs - ranMs)
             : null;
-        const toolCallId = tp.call_id && tp.call_id.trim() ? tp.call_id.trim() : `${tp.message_id}:${tp.ordinal}`;
         const toolName = typeof data.name === "string" && data.name.trim() ? data.name.trim() : "unknown";
 
         tools.push({
-          id: `oc:${s.id}:${toolCallId}`,
+          id: toolRowId,
           toolCallId,
           toolName,
           durationMs,
@@ -380,6 +449,28 @@ export async function importOpenCodeSessions(
       try {
         const dirtyDates = new Set<string>();
         const replaceDates = new Set<string>();
+
+        // If this is a forked session, prune any previously-imported ancestor duplicates.
+        if (skippedForkMessageIds.size > 0) {
+          const delPrompt = db.db.prepare("DELETE FROM prompts WHERE id = ? RETURNING local_date");
+          const delLlm = db.db.prepare("DELETE FROM llm_calls WHERE id = ? RETURNING local_date");
+          for (const skippedId of skippedForkMessageIds) {
+            for (const row of delPrompt.all(`oc:prompt:${s.id}:${skippedId}`) as Array<{ local_date: string }>) {
+              replaceDates.add(row.local_date);
+            }
+            for (const row of delLlm.all(`oc:llm:${s.id}:${skippedId}`) as Array<{ local_date: string }>) {
+              replaceDates.add(row.local_date);
+            }
+          }
+          if (skippedForkToolIds.length > 0) {
+            const delTool = db.db.prepare("DELETE FROM tool_calls WHERE id = ? RETURNING local_date");
+            for (const toolId of skippedForkToolIds) {
+              for (const row of delTool.all(toolId) as Array<{ local_date: string }>) {
+                replaceDates.add(row.local_date);
+              }
+            }
+          }
+        }
 
         db.upsertProject({
           id: project.id,
@@ -516,6 +607,23 @@ export async function importOpenCodeSessions(
              run_id, local_date, machine_id, session_id, active_ms, ui_wait_ms, updated_at_ms
            ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         );
+
+        // Remove orphaned runs for this session (e.g., pre-fork ancestor runs from an older import).
+        const currentRunIds = new Set(runs.map((r) => r.id));
+        const existingRuns = db.db
+          .prepare("SELECT id FROM agent_runs WHERE session_id = ?")
+          .all(ocSessionId) as Array<{ id: string }>;
+        const deleteRun = db.db.prepare("DELETE FROM agent_runs WHERE id = ?");
+        for (const er of existingRuns) {
+          if (!currentRunIds.has(er.id)) {
+            const staleDates = (selectOldSliceDates.all(er.id) as Array<{ local_date: string }>).map(
+              (row) => row.local_date,
+            );
+            deleteSlices.run(er.id);
+            deleteRun.run(er.id);
+            for (const d of staleDates) replaceDates.add(d);
+          }
+        }
 
         for (const r of runs) {
           const slices = splitRunAcrossMidnights(r.startMs, r.endMs);
