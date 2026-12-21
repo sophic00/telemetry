@@ -1,5 +1,5 @@
 import type { TelemetryConfig } from "./config.ts";
-import { SYNC_TABLES, type SyncStateRow, type SyncTableName, type TelemetryDb } from "./db.ts";
+import { SYNC_KINDS, type SyncPendingCounts, type TelemetryDb } from "./db.ts";
 import { getDateRange } from "./time.ts";
 
 export interface PeriodSummary {
@@ -84,10 +84,11 @@ export interface TelemetryStatus {
     url: string;
     configured: boolean;
     pendingTotal: number;
-    pendingByTable: Record<SyncTableName, number>;
+    pendingByTable: SyncPendingCounts;
     lastSyncedAtMs: number | null;
     lastError: string | null;
-    states: SyncStateRow[];
+    consecutiveFailures: number;
+    nextRetryAtMs: number;
   };
 }
 
@@ -327,19 +328,8 @@ export function getStatus(db: TelemetryDb, cfg: TelemetryConfig): TelemetryStatu
   const count = (sql: string): number => (db.db.prepare(sql).get() as { cnt: number }).cnt;
 
   const pendingByTable = db.countPendingSyncRows();
-  const pendingTotal = SYNC_TABLES.reduce((sum, name) => sum + pendingByTable[name], 0);
-  const states = db.getSyncStates();
-  let lastSyncedAtMs: number | null = null;
-  let lastError: string | null = null;
-
-  for (const st of states) {
-    if (st.last_synced_at_ms !== null && (lastSyncedAtMs === null || st.last_synced_at_ms > lastSyncedAtMs)) {
-      lastSyncedAtMs = st.last_synced_at_ms;
-    }
-    if (!lastError && st.last_error) {
-      lastError = st.last_error;
-    }
-  }
+  const pendingTotal = SYNC_KINDS.reduce((sum, name) => sum + pendingByTable[name], 0);
+  const runtime = db.getSyncRuntime();
 
   return {
     enabled: cfg.enabled,
@@ -361,9 +351,10 @@ export function getStatus(db: TelemetryDb, cfg: TelemetryConfig): TelemetryStatu
       configured: cfg.syncEnabled && Boolean(cfg.syncUrl) && Boolean(cfg.syncToken),
       pendingTotal,
       pendingByTable,
-      lastSyncedAtMs,
-      lastError,
-      states,
+      lastSyncedAtMs: runtime.last_synced_at_ms,
+      lastError: runtime.last_error,
+      consecutiveFailures: runtime.consecutive_failures,
+      nextRetryAtMs: runtime.next_retry_at_ms,
     },
   };
 }
