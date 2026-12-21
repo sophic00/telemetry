@@ -58,7 +58,7 @@ function readStdinJson(timeoutMs = 1_500): Promise<Record<string, unknown>> {
 
 function spawnBackgroundSync(): void {
   try {
-    const child = spawn(CLI_BIN_PATH, ["sync"], {
+    const child = spawn(CLI_BIN_PATH, ["sync", "--background"], {
       detached: true,
       stdio: "ignore",
     });
@@ -108,60 +108,20 @@ async function runReprice(args: string[]): Promise<void> {
       totalAddedUsd: Number(res.totalAddedUsd.toFixed(6)),
     };
 
-    if (!dryRun && res.updatedRows.length > 0) {
-      const minCreated = res.updatedRows.reduce(
-        (min, r) => (r.created_at_ms < min ? r.created_at_ms : min),
-        res.updatedRows[0].created_at_ms,
-      );
-
-      if (shouldSync && cfg.syncEnabled && cfg.syncUrl && cfg.syncToken) {
-        const endpoint = `${cfg.syncUrl.replace(/\/+$/, "")}/api/ingest`;
-        const chunkSize = 500;
-        let batches = 0;
-        let rowsSent = 0;
-        let syncErr: string | null = null;
-
-        try {
-          for (let i = 0; i < res.updatedRows.length; i += chunkSize) {
-            const chunk = res.updatedRows.slice(i, i + chunkSize);
-            const resp = await fetch(endpoint, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${cfg.syncToken}`,
-              },
-              body: JSON.stringify({ llm_calls: chunk }),
-              signal: AbortSignal.timeout(20_000),
-            });
-            if (!resp.ok) {
-              const text = await resp.text().catch(() => "");
-              syncErr = `HTTP ${resp.status}${text ? `: ${text.slice(0, 160)}` : ""}`;
-              break;
-            }
-            const body = (await resp.json().catch(() => null)) as { ok?: boolean } | null;
-            if (!body || body.ok !== true) {
-              syncErr = "Invalid ingest response payload";
-              break;
-            }
-            batches += 1;
-            rowsSent += chunk.length;
-          }
-        } catch (err) {
-          syncErr = err instanceof Error ? err.message : String(err);
-        }
-
-        if (syncErr) {
-          db.rewindSyncCursor("llm_calls", minCreated);
-          report.sync = { status: "error", batches, rowsSent, error: syncErr };
+    if (!dryRun && res.updatedRows.length > 0 && shouldSync) {
+      if (cfg.syncEnabled && cfg.syncUrl && cfg.syncToken) {
+        const syncCfg = { ...cfg, syncTimeoutMs: Math.max(cfg.syncTimeoutMs, 20_000) };
+        const syncer = new TelemetrySyncer(
+          () => db,
+          () => syncCfg,
+        );
+        const syncRes = await syncer.syncNow(500);
+        report.sync = syncRes;
+        if (syncRes.status === "error") {
           process.exitCode = 1;
-        } else {
-          report.sync = { status: "synced", batches, rowsSent };
         }
       } else {
-        db.rewindSyncCursor("llm_calls", minCreated);
-        if (shouldSync) {
-          report.sync = { status: "not_configured" };
-        }
+        report.sync = { status: "not_configured" };
       }
     }
 
@@ -181,10 +141,12 @@ async function runSync(args: string[]): Promise<void> {
   let maxBatches = 500;
   let resyncSessions = false;
   let resyncAll = false;
+  let background = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--resync-sessions") resyncSessions = true;
     else if (a === "--resync-all") resyncAll = true;
+    else if (a === "--background") background = true;
     else if (a === "--max-batches" && args[i + 1]) maxBatches = Math.max(1, Number(args[++i]) || 500);
   }
 
@@ -192,15 +154,15 @@ async function runSync(args: string[]): Promise<void> {
   const db = new TelemetryDb(cfg.dbPath);
   try {
     if (resyncAll) {
-      db.resetAllSyncCursors();
+      db.markAllDirtyForSync();
     } else if (resyncSessions) {
-      db.resetTableSyncCursor("sessions");
+      db.markAllSessionsDirtyForSync();
     }
     const syncer = new TelemetrySyncer(
       () => db,
       () => syncCfg,
     );
-    const result = await syncer.syncNow(maxBatches);
+    const result = await syncer.syncNow(maxBatches, { respectBackoff: background });
     console.log(JSON.stringify(result, null, 2));
     if (result.status === "error") {
       process.exitCode = 1;
@@ -216,6 +178,7 @@ async function runImport(args: string[]): Promise<void> {
   const dryRun = flags.has("--dry-run");
   const force = flags.has("--force");
   const shouldSync = flags.has("--sync");
+  const background = flags.has("--background");
 
   const cfg = loadConfig();
   const db = dryRun || !cfg.enabled ? null : new TelemetryDb(cfg.dbPath);
@@ -244,7 +207,7 @@ async function runImport(args: string[]): Promise<void> {
         () => db,
         () => cfg,
       );
-      report.sync = await syncer.syncNow(200);
+      report.sync = await syncer.syncNow(200, { respectBackoff: background });
     }
   } finally {
     db?.close();
@@ -422,9 +385,9 @@ async function main(): Promise<void> {
       "Usage: agent-telemetry <command>",
       "  hook claude <Event>                               Handle Claude Code lifecycle hook (stdin JSON)",
       "  hook antigravity <Event>                          Handle Antigravity lifecycle hook (stdin JSON)",
-      "  import <claude|antigravity|opencode|all> [flags]  Import transcripts/DB (--dry-run --force --sync)",
+      "  import <claude|antigravity|opencode|all> [flags]  Import transcripts/DB (--dry-run --force --sync --background)",
       "  reprice [--dry-run] [--sync]                      Backfill API-rate costs on $0 antigravity/claude rows",
-      "  sync [--max-batches N] [--resync-sessions] [--resync-all] Sync pending rows to Cloudflare D1",
+      "  sync [--max-batches N] [--resync-sessions] [--resync-all] [--background] Sync dirty rollups to Cloudflare D1",
       "  stats [today|week|month|agents|projects|models|tools|status]",
       "  install [--claude|--antigravity|--opencode|--all] Wire local hooks/plugins idempotently",
     ].join("\n"),

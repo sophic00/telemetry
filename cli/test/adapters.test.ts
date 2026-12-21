@@ -299,6 +299,10 @@ describe("Multi-Agent Adapters", () => {
       };
       assert.ok(Math.abs(req2.cost_total - 0.6) < 1e-6);
 
+      // Dirty tracking must mark only the affected day (2026-12-20) and sessions, not unrelated dates.
+      const dirtyDays = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'day'").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
+      assert.deepEqual(dirtyDays, ["2026-12-20"]);
+
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -481,6 +485,9 @@ describe("Multi-Agent Adapters", () => {
       assert.equal(histSess.parent_session_id, "ag:conv-live");
       assert.equal(histSess.session_name, "Historical child");
 
+      const dirtyDays = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'day'").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
+      assert.deepEqual(dirtyDays, ["2026-12-20"]);
+
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -656,6 +663,9 @@ describe("Multi-Agent Adapters", () => {
       assert.equal(subRow.is_subagent, 1);
       assert.equal(subRow.parent_session_id, "oc:ses-1");
 
+      const dirtyDays = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'day'").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
+      assert.deepEqual(dirtyDays, ["2026-12-20"]);
+
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -789,14 +799,21 @@ describe("Multi-Agent Adapters", () => {
       insertCall("c-cc-sub", "cc:main:sub:a1", "anthropic", "claude-opus-5-5");
       insertCall("c-oc", "oc:s1", "google", "gemini-4-neon");
 
+      // Clear dirty tracking before reprice to prove only repriced day/sessions are marked dirty.
+      db.db.exec("DELETE FROM sync_dirty");
+
       const dry = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t), { dryRun: true });
       assert.equal(dry.updated, 2);
       const afterDry = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = 'c-ag'").get() as { cost_total: number };
       assert.equal(afterDry.cost_total, 0);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 0, days: 0 });
 
       const applied = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t));
       assert.equal(applied.updated, 2);
       assert.equal(applied.updatedRows.length, 2);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 2, days: 1 });
+      const dirtySessions = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'session' ORDER BY entity_key").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
+      assert.deepEqual(dirtySessions, ["ag:s1", "cc:main"]);
 
       const costOf = (id: string) => (db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get(id) as { cost_total: number }).cost_total;
       assert.ok(costOf("c-ag") > 0);

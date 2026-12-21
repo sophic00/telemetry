@@ -526,11 +526,7 @@ export async function syncClaudeTranscript(
 
   db.db.exec("BEGIN IMMEDIATE");
   try {
-    const minTs: Partial<Record<"projects" | "sessions" | "prompts" | "llm_calls" | "tool_calls" | "agent_runs" | "agent_run_daily_slices", number>> = {};
-    const markMin = (tbl: keyof typeof minTs, ts: number) => {
-      if (!Number.isFinite(ts)) return;
-      if (minTs[tbl] === undefined || ts < minTs[tbl]) minTs[tbl] = ts;
-    };
+    const dirtyDates = new Set<string>();
 
     db.upsertProject({
       id: project.id,
@@ -541,7 +537,6 @@ export async function syncClaudeTranscript(
       created_at_ms: safeStart,
       updated_at_ms: safeEnd,
     });
-    markMin("projects", safeEnd);
 
     db.upsertSession({
       id: ccSessionId,
@@ -558,9 +553,9 @@ export async function syncClaudeTranscript(
       ended_at_ms: safeEnd,
       updated_at_ms: safeEnd,
     });
-    markMin("sessions", safeEnd);
 
     for (const p of prompts) {
+      const localDate = toLocalDate(p.ts);
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO prompts (
@@ -572,7 +567,7 @@ export async function syncClaudeTranscript(
           `cc:prompt:${ccSessionId}:${p.id}`,
           cfg.machineId,
           ccSessionId,
-          toLocalDate(p.ts),
+          localDate,
           "claude-code",
           "normal",
           p.charCount,
@@ -581,7 +576,7 @@ export async function syncClaudeTranscript(
         );
       if (info.changes > 0) {
         stats.promptsInserted += 1;
-        markMin("prompts", p.ts);
+        dirtyDates.add(localDate);
       }
     }
 
@@ -608,6 +603,7 @@ export async function syncClaudeTranscript(
           costInfo = { total: est.costTotal, fromProvider: 0 };
         }
       }
+      const localDate = toLocalDate(c.timestampMs);
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO llm_calls (
@@ -623,7 +619,7 @@ export async function syncClaudeTranscript(
           `cc:llm:${ccSessionId}:${c.requestKey}`,
           cfg.machineId,
           ccSessionId,
-          toLocalDate(c.timestampMs),
+          localDate,
           "assistant",
           c.provider,
           c.model,
@@ -648,7 +644,7 @@ export async function syncClaudeTranscript(
         );
       if (info.changes > 0) {
         stats.llmCallsInserted += 1;
-        markMin("llm_calls", c.timestampMs);
+        dirtyDates.add(localDate);
       }
     }
 
@@ -657,6 +653,7 @@ export async function syncClaudeTranscript(
       const started = meta?.startedAtMs ?? callStartedMs.get(tr.toolUseId) ?? null;
       const durationMs =
         started !== null && tr.timestampMs >= started ? Math.max(0, tr.timestampMs - started) : null;
+      const localDate = toLocalDate(tr.timestampMs);
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO tool_calls (
@@ -668,7 +665,7 @@ export async function syncClaudeTranscript(
           `cc:${ccSessionId}:${tr.toolUseId}`,
           cfg.machineId,
           ccSessionId,
-          toLocalDate(tr.timestampMs),
+          localDate,
           tr.toolUseId,
           null,
           meta?.toolName ?? "unknown",
@@ -679,7 +676,7 @@ export async function syncClaudeTranscript(
         );
       if (info.changes > 0) {
         stats.toolCallsInserted += 1;
-        markMin("tool_calls", tr.timestampMs);
+        dirtyDates.add(localDate);
       }
     }
 
@@ -700,7 +697,6 @@ export async function syncClaudeTranscript(
           active_ms: activeMs,
           updated_at_ms: r.endMs,
         });
-        markMin("agent_runs", r.endMs);
         for (const s of slices) {
           db.db
             .prepare(
@@ -709,14 +705,18 @@ export async function syncClaudeTranscript(
                ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(r.id, s.localDate, cfg.machineId, ccSessionId, s.activeMs, s.uiWaitMs, r.endMs);
-          markMin("agent_run_daily_slices", r.endMs);
+          dirtyDates.add(s.localDate);
         }
         stats.agentRunsInserted += 1;
       }
     }
 
-    for (const [tbl, ts] of Object.entries(minTs) as Array<[keyof typeof minTs, number]>) {
-      db.rewindSyncCursor(tbl, ts);
+    const nowMs = Date.now();
+    for (const d of dirtyDates) {
+      db.markDirty("day", d, nowMs);
+    }
+    if (dirtyDates.size > 0) {
+      db.markDirty("session", ccSessionId, nowMs);
     }
 
     db.setImporterCursor(
@@ -727,7 +727,7 @@ export async function syncClaudeTranscript(
         seenRequestIds: Array.from(seenSet),
         prevCostByModel,
       } satisfies ClaudeTranscriptCursor,
-      Date.now(),
+      nowMs,
     );
 
     db.db.exec("COMMIT");

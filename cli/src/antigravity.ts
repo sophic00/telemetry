@@ -346,11 +346,7 @@ export async function syncAntigravityTranscript(
 
   db.db.exec("BEGIN IMMEDIATE");
   try {
-    const minTs: Partial<Record<"projects" | "sessions" | "prompts" | "llm_calls" | "tool_calls" | "agent_runs" | "agent_run_daily_slices", number>> = {};
-    const markMin = (tbl: keyof typeof minTs, ts: number) => {
-      if (!Number.isFinite(ts)) return;
-      if (minTs[tbl] === undefined || ts < minTs[tbl]) minTs[tbl] = ts;
-    };
+    const dirtyDates = new Set<string>();
 
     db.upsertProject({
       id: project.id,
@@ -361,7 +357,6 @@ export async function syncAntigravityTranscript(
       created_at_ms: safeStart,
       updated_at_ms: safeEnd,
     });
-    markMin("projects", safeEnd);
 
     db.upsertSession({
       id: agSessionId,
@@ -378,9 +373,9 @@ export async function syncAntigravityTranscript(
       ended_at_ms: safeEnd,
       updated_at_ms: safeEnd,
     });
-    markMin("sessions", safeEnd);
 
     for (const p of prompts) {
+      const localDate = toLocalDate(p.ts);
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO prompts (
@@ -392,7 +387,7 @@ export async function syncAntigravityTranscript(
           `ag:prompt:${conversationId}:${p.stepIdx}`,
           cfg.machineId,
           agSessionId,
-          toLocalDate(p.ts),
+          localDate,
           p.source,
           "normal",
           p.charCount,
@@ -401,7 +396,7 @@ export async function syncAntigravityTranscript(
         );
       if (info.changes > 0) {
         stats.promptsInserted += 1;
-        markMin("prompts", p.ts);
+        dirtyDates.add(localDate);
       }
     }
 
@@ -412,6 +407,7 @@ export async function syncAntigravityTranscript(
         cacheReadTokens: l.cacheReadTokens,
         cacheWriteTokens: 0,
       });
+      const localDate = toLocalDate(l.ts);
       const info = db.db
         .prepare(
           `INSERT OR IGNORE INTO llm_calls (
@@ -427,7 +423,7 @@ export async function syncAntigravityTranscript(
           `ag:llm:${conversationId}:${l.stepIdx}`,
           cfg.machineId,
           agSessionId,
-          toLocalDate(l.ts),
+          localDate,
           "assistant",
           l.provider,
           l.modelId,
@@ -452,13 +448,14 @@ export async function syncAntigravityTranscript(
         );
       if (info.changes > 0) {
         stats.llmCallsInserted += 1;
-        markMin("llm_calls", l.ts);
+        dirtyDates.add(localDate);
       }
     }
 
     if (canInsertTxTools) {
       for (const tc of txTools) {
         const id = `ag:txtool:${conversationId}:${tc.stepIdx}:${tc.toolIdx}`;
+        const localDate = toLocalDate(tc.ts);
         const info = db.db
           .prepare(
             `INSERT OR IGNORE INTO tool_calls (
@@ -470,7 +467,7 @@ export async function syncAntigravityTranscript(
             id,
             cfg.machineId,
             agSessionId,
-            toLocalDate(tc.ts),
+            localDate,
             `${tc.stepIdx}:${tc.toolIdx}`,
             null,
             tc.toolName,
@@ -481,7 +478,7 @@ export async function syncAntigravityTranscript(
           );
         if (info.changes > 0) {
           stats.toolCallsInserted += 1;
-          markMin("tool_calls", tc.ts);
+          dirtyDates.add(localDate);
         }
       }
     }
@@ -505,7 +502,6 @@ export async function syncAntigravityTranscript(
           active_ms: activeMs,
           updated_at_ms: r.endMs,
         });
-        markMin("agent_runs", r.endMs);
         for (const s of slices) {
           db.db
             .prepare(
@@ -514,17 +510,21 @@ export async function syncAntigravityTranscript(
                ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(runId, s.localDate, cfg.machineId, agSessionId, s.activeMs, s.uiWaitMs, r.endMs);
-          markMin("agent_run_daily_slices", r.endMs);
+          dirtyDates.add(s.localDate);
         }
         stats.agentRunsInserted += 1;
       }
     }
 
-    for (const [tbl, ts] of Object.entries(minTs) as Array<[keyof typeof minTs, number]>) {
-      db.rewindSyncCursor(tbl, ts);
+    const nowMs = Date.now();
+    for (const d of dirtyDates) {
+      db.markDirty("day", d, nowMs);
+    }
+    if (dirtyDates.size > 0) {
+      db.markDirty("session", agSessionId, nowMs);
     }
 
-    db.setImporterCursor(cursorKey, fileStat, Date.now());
+    db.setImporterCursor(cursorKey, fileStat, nowMs);
     db.db.exec("COMMIT");
   } catch (err) {
     db.db.exec("ROLLBACK");

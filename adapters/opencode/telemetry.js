@@ -11,7 +11,7 @@ function triggerImportAndSync() {
   if (now - lastTriggerMs < DEBOUNCE_MS) return;
   lastTriggerMs = now;
   try {
-    const child = spawn(CLI_BIN, ["import", "opencode", "--sync"], {
+    const child = spawn(CLI_BIN, ["import", "opencode", "--sync", "--background"], {
       detached: true,
       stdio: "ignore",
     });

@@ -338,11 +338,8 @@ export async function importOpenCodeSessions(
 
       db.db.exec("BEGIN IMMEDIATE");
       try {
-        const minTs: Partial<Record<"projects" | "sessions" | "prompts" | "llm_calls" | "tool_calls" | "agent_runs" | "agent_run_daily_slices", number>> = {};
-        const markMin = (tbl: keyof typeof minTs, ts: number) => {
-          if (!Number.isFinite(ts)) return;
-          if (minTs[tbl] === undefined || ts < minTs[tbl]) minTs[tbl] = ts;
-        };
+        const dirtyDates = new Set<string>();
+        const replaceDates = new Set<string>();
 
         db.upsertProject({
           id: project.id,
@@ -353,7 +350,6 @@ export async function importOpenCodeSessions(
           created_at_ms: s.time_created,
           updated_at_ms: s.time_updated,
         });
-        markMin("projects", s.time_updated);
 
         db.upsertSession({
           id: ocSessionId,
@@ -370,9 +366,9 @@ export async function importOpenCodeSessions(
           ended_at_ms: endedAtMs,
           updated_at_ms: s.time_updated,
         });
-        markMin("sessions", s.time_updated);
 
         for (const p of prompts) {
+          const localDate = toLocalDate(p.ts);
           const info = db.db
             .prepare(
               `INSERT OR IGNORE INTO prompts (
@@ -384,7 +380,7 @@ export async function importOpenCodeSessions(
               p.id,
               cfg.machineId,
               ocSessionId,
-              toLocalDate(p.ts),
+              localDate,
               "opencode",
               "normal",
               p.charCount,
@@ -393,11 +389,12 @@ export async function importOpenCodeSessions(
             );
           if (info.changes > 0) {
             stats.promptsInserted += 1;
-            markMin("prompts", p.ts);
+            dirtyDates.add(localDate);
           }
         }
 
         for (const l of llmCalls) {
+          const localDate = toLocalDate(l.createdAtMs);
           const info = db.db
             .prepare(
               `INSERT OR IGNORE INTO llm_calls (
@@ -413,7 +410,7 @@ export async function importOpenCodeSessions(
               l.id,
               cfg.machineId,
               ocSessionId,
-              toLocalDate(l.createdAtMs),
+              localDate,
               l.source,
               l.provider,
               l.modelId,
@@ -438,11 +435,12 @@ export async function importOpenCodeSessions(
             );
           if (info.changes > 0) {
             stats.llmCallsInserted += 1;
-            markMin("llm_calls", l.createdAtMs);
+            dirtyDates.add(localDate);
           }
         }
 
         for (const t of tools) {
+          const localDate = toLocalDate(t.createdAtMs);
           const info = db.db
             .prepare(
               `INSERT OR IGNORE INTO tool_calls (
@@ -454,7 +452,7 @@ export async function importOpenCodeSessions(
               t.id,
               cfg.machineId,
               ocSessionId,
-              toLocalDate(t.createdAtMs),
+              localDate,
               t.toolCallId,
               null,
               t.toolName,
@@ -465,9 +463,19 @@ export async function importOpenCodeSessions(
             );
           if (info.changes > 0) {
             stats.toolCallsInserted += 1;
-            markMin("tool_calls", t.createdAtMs);
+            dirtyDates.add(localDate);
           }
         }
+
+        const selectOldSliceDates = db.db.prepare(
+          "SELECT DISTINCT local_date FROM agent_run_daily_slices WHERE run_id = ?",
+        );
+        const deleteSlices = db.db.prepare("DELETE FROM agent_run_daily_slices WHERE run_id = ?");
+        const insertSlice = db.db.prepare(
+          `INSERT INTO agent_run_daily_slices (
+             run_id, local_date, machine_id, session_id, active_ms, ui_wait_ms, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
 
         for (const r of runs) {
           const slices = splitRunAcrossMidnights(r.startMs, r.endMs);
@@ -485,22 +493,34 @@ export async function importOpenCodeSessions(
             active_ms: activeMs,
             updated_at_ms: r.endMs,
           });
-          markMin("agent_runs", r.endMs);
-          db.db.prepare("DELETE FROM agent_run_daily_slices WHERE run_id = ?").run(r.id);
-          const insertSlice = db.db.prepare(
-            `INSERT INTO agent_run_daily_slices (
-               run_id, local_date, machine_id, session_id, active_ms, ui_wait_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          const oldDates = (selectOldSliceDates.all(r.id) as Array<{ local_date: string }>).map(
+            (row) => row.local_date,
           );
+          const newDateSet = new Set(slices.map((sl) => sl.localDate));
+          deleteSlices.run(r.id);
           for (const sl of slices) {
             insertSlice.run(r.id, sl.localDate, cfg.machineId, ocSessionId, sl.activeMs, sl.uiWaitMs, r.endMs);
-            markMin("agent_run_daily_slices", r.endMs);
+            dirtyDates.add(sl.localDate);
+          }
+          for (const oldDate of oldDates) {
+            if (!newDateSet.has(oldDate)) {
+              replaceDates.add(oldDate);
+            }
           }
           stats.agentRunsUpserted += 1;
         }
 
-        for (const [tbl, ts] of Object.entries(minTs) as Array<[keyof typeof minTs, number]>) {
-          db.rewindSyncCursor(tbl, ts);
+        const nowMs = Date.now();
+        for (const d of replaceDates) {
+          db.markDirty("day", d, nowMs, true);
+        }
+        for (const d of dirtyDates) {
+          if (!replaceDates.has(d)) {
+            db.markDirty("day", d, nowMs, false);
+          }
+        }
+        if (dirtyDates.size > 0 || replaceDates.size > 0) {
+          db.markDirty("session", ocSessionId, nowMs);
         }
 
         db.db.exec("COMMIT");
