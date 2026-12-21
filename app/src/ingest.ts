@@ -1,5 +1,5 @@
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_TOTAL_ROWS = 2_000;
+const MAX_TOTAL_ROWS = 5_000;
 const D1_BATCH_CHUNK = 100;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -17,6 +17,18 @@ function asOptStr(v: unknown): string | null {
   if (v === undefined || v === null) return null;
   if (typeof v === "string") return v;
   throw new ValidationError("Expected optional string");
+}
+
+const CLEAR_TABLES = [
+  "daily_tool_stats",
+  "daily_model_stats",
+  "daily_stats",
+  "session_days",
+] as const;
+
+function asOptStrDefault(v: unknown, fallback: string): string {
+  const s = asOptStr(v)?.trim();
+  return s ? s : fallback;
 }
 
 function asInt(v: unknown, field: string, fallback?: number): number {
@@ -73,27 +85,31 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
     return Response.json({ ok: false, error: "JSON body must be an object" }, { status: 400 });
   }
 
+  if (parsed.version !== 2) {
+    return Response.json(
+      { ok: false, error: "Unsupported ingest payload version; expected version 2 (rollups)" },
+      { status: 400 },
+    );
+  }
+
   try {
     const projects = asArray(parsed.projects, "projects");
     const sessions = asArray(parsed.sessions, "sessions");
-    const agentRuns = asArray(parsed.agent_runs, "agent_runs");
-    const slices = asArray(parsed.agent_run_daily_slices, "agent_run_daily_slices");
-    const prompts = asArray(parsed.prompts, "prompts");
-    const llmCalls = asArray(parsed.llm_calls, "llm_calls");
-    const toolCalls = asArray(parsed.tool_calls, "tool_calls");
-    const telemetryEvents = asArray(parsed.telemetry_events, "telemetry_events");
+    const clearDays = asArray(parsed.clear_days, "clear_days");
+    const sessionDays = asArray(parsed.session_days, "session_days");
+    const dailyStats = asArray(parsed.daily_stats, "daily_stats");
+    const dailyModelStats = asArray(parsed.daily_model_stats, "daily_model_stats");
+    const dailyToolStats = asArray(parsed.daily_tool_stats, "daily_tool_stats");
 
     const totalRows =
       projects.length +
       sessions.length +
-      agentRuns.length +
-      slices.length +
-      prompts.length +
-      llmCalls.length +
-      toolCalls.length +
-      telemetryEvents.length;
+      sessionDays.length +
+      dailyStats.length +
+      dailyModelStats.length +
+      dailyToolStats.length;
 
-    if (totalRows > MAX_TOTAL_ROWS) {
+    if (totalRows > MAX_TOTAL_ROWS || clearDays.length > 500) {
       return Response.json(
         { ok: false, error: `Batch exceeds ${MAX_TOTAL_ROWS} row limit` },
         { status: 400 },
@@ -101,6 +117,7 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
     }
 
     const statements: D1PreparedStatement[] = [];
+    let maxEventMs = 0;
 
     for (const p of projects) {
       if (!isRecord(p)) throw new ValidationError("Invalid project row");
@@ -114,7 +131,12 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
                root_path = excluded.root_path,
                repo_remote = COALESCE(excluded.repo_remote, projects.repo_remote),
                updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= projects.updated_at_ms`,
+             WHERE excluded.updated_at_ms >= projects.updated_at_ms
+               AND (
+                 projects.name != excluded.name
+                 OR projects.root_path != excluded.root_path
+                 OR (excluded.repo_remote IS NOT NULL AND projects.repo_remote IS NOT excluded.repo_remote)
+               )`,
           )
           .bind(
             asStr(p.id, "projects.id"),
@@ -130,16 +152,20 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
 
     for (const s of sessions) {
       if (!isRecord(s)) throw new ValidationError("Invalid session row");
-      const rawAgent = asOptStr(s.agent);
-      const agent = rawAgent && rawAgent.trim().length > 0 ? rawAgent.trim() : "pi";
+      const agent = asOptStrDefault(s.agent, "pi");
+      const updatedAtMs = asInt(s.updated_at_ms, "sessions.updated_at_ms");
+      if (updatedAtMs > maxEventMs) maxEventMs = updatedAtMs;
+
       statements.push(
         db
           .prepare(
             `INSERT INTO sessions (
                id, machine_id, project_id, agent, mode, git_branch, session_name,
                is_subagent, parent_session_id, is_ephemeral,
-               started_at_ms, ended_at_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               started_at_ms, ended_at_ms, updated_at_ms,
+               prompts_count, llm_calls_count, total_tokens, cost_total, active_ms,
+               first_local_date, last_local_date
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                agent = excluded.agent,
@@ -150,8 +176,33 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
                parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                is_ephemeral = excluded.is_ephemeral,
                ended_at_ms = COALESCE(excluded.ended_at_ms, sessions.ended_at_ms),
-               updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= sessions.updated_at_ms`,
+               updated_at_ms = excluded.updated_at_ms,
+               prompts_count = excluded.prompts_count,
+               llm_calls_count = excluded.llm_calls_count,
+               total_tokens = excluded.total_tokens,
+               cost_total = excluded.cost_total,
+               active_ms = excluded.active_ms,
+               first_local_date = excluded.first_local_date,
+               last_local_date = excluded.last_local_date
+             WHERE excluded.updated_at_ms >= sessions.updated_at_ms
+               AND (
+                 sessions.project_id != excluded.project_id
+                 OR sessions.agent != excluded.agent
+                 OR sessions.mode != excluded.mode
+                 OR COALESCE(excluded.git_branch, sessions.git_branch) IS NOT sessions.git_branch
+                 OR COALESCE(excluded.session_name, sessions.session_name) IS NOT sessions.session_name
+                 OR MAX(sessions.is_subagent, excluded.is_subagent) != sessions.is_subagent
+                 OR COALESCE(excluded.parent_session_id, sessions.parent_session_id) IS NOT sessions.parent_session_id
+                 OR sessions.is_ephemeral != excluded.is_ephemeral
+                 OR COALESCE(excluded.ended_at_ms, sessions.ended_at_ms) IS NOT sessions.ended_at_ms
+                 OR sessions.prompts_count != excluded.prompts_count
+                 OR sessions.llm_calls_count != excluded.llm_calls_count
+                 OR sessions.total_tokens != excluded.total_tokens
+                 OR ABS(sessions.cost_total - excluded.cost_total) > 1e-12
+                 OR sessions.active_ms != excluded.active_ms
+                 OR sessions.first_local_date IS NOT excluded.first_local_date
+                 OR sessions.last_local_date IS NOT excluded.last_local_date
+               )`,
           )
           .bind(
             asStr(s.id, "sessions.id"),
@@ -166,210 +217,284 @@ export async function handleIngest(request: Request, db: D1Database): Promise<Re
             asInt(s.is_ephemeral, "sessions.is_ephemeral", 0),
             asInt(s.started_at_ms, "sessions.started_at_ms"),
             asOptInt(s.ended_at_ms),
-            asInt(s.updated_at_ms, "sessions.updated_at_ms"),
+            updatedAtMs,
+            asInt(s.prompts_count, "sessions.prompts_count", 0),
+            asInt(s.llm_calls_count, "sessions.llm_calls_count", 0),
+            asInt(s.total_tokens, "sessions.total_tokens", 0),
+            asNum(s.cost_total),
+            asInt(s.active_ms, "sessions.active_ms", 0),
+            asOptStr(s.first_local_date),
+            asOptStr(s.last_local_date),
           ),
       );
     }
 
-    for (const r of agentRuns) {
-      if (!isRecord(r)) throw new ValidationError("Invalid agent_runs row");
+    for (const cd of clearDays) {
+      if (!isRecord(cd)) throw new ValidationError("Invalid clear_days entry");
+      const machineId = asStr(cd.machine_id, "clear_days.machine_id");
+      const localDate = asStr(cd.local_date, "clear_days.local_date");
+      for (const table of CLEAR_TABLES) {
+        statements.push(
+          db.prepare(`DELETE FROM ${table} WHERE local_date = ? AND machine_id = ?`).bind(localDate, machineId),
+        );
+      }
+    }
+
+    for (const sd of sessionDays) {
+      if (!isRecord(sd)) throw new ValidationError("Invalid session_days row");
+      const agent = asOptStrDefault(sd.agent, "pi");
       statements.push(
         db
           .prepare(
-            `INSERT INTO agent_runs (
-               id, machine_id, session_id, pid, status,
-               started_at_ms, ended_at_ms, last_heartbeat_ms,
-               ui_wait_ms, active_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               status = excluded.status,
-               ended_at_ms = excluded.ended_at_ms,
-               last_heartbeat_ms = MAX(agent_runs.last_heartbeat_ms, excluded.last_heartbeat_ms),
-               ui_wait_ms = excluded.ui_wait_ms,
-               active_ms = excluded.active_ms,
-               updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= agent_runs.updated_at_ms`,
+            `INSERT INTO session_days (
+               local_date, machine_id, session_id, project_id, agent, has_prompts
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(local_date, session_id) DO UPDATE SET
+               machine_id = excluded.machine_id,
+               project_id = excluded.project_id,
+               agent = excluded.agent,
+               has_prompts = excluded.has_prompts
+             WHERE session_days.machine_id != excluded.machine_id
+                OR session_days.project_id != excluded.project_id
+                OR session_days.agent != excluded.agent
+                OR session_days.has_prompts != excluded.has_prompts`,
           )
           .bind(
-            asStr(r.id, "agent_runs.id"),
-            asStr(r.machine_id, "agent_runs.machine_id"),
-            asStr(r.session_id, "agent_runs.session_id"),
-            asOptInt(r.pid),
-            asStr(r.status, "agent_runs.status"),
-            asInt(r.started_at_ms, "agent_runs.started_at_ms"),
-            asOptInt(r.ended_at_ms),
-            asInt(r.last_heartbeat_ms, "agent_runs.last_heartbeat_ms"),
-            asInt(r.ui_wait_ms, "agent_runs.ui_wait_ms", 0),
-            asInt(r.active_ms, "agent_runs.active_ms", 0),
-            asInt(r.updated_at_ms, "agent_runs.updated_at_ms"),
+            asStr(sd.local_date, "session_days.local_date"),
+            asStr(sd.machine_id, "session_days.machine_id"),
+            asStr(sd.session_id, "session_days.session_id"),
+            asStr(sd.project_id, "session_days.project_id"),
+            agent,
+            asInt(sd.has_prompts, "session_days.has_prompts", 0),
           ),
       );
     }
 
-    for (const sl of slices) {
-      if (!isRecord(sl)) throw new ValidationError("Invalid agent_run_daily_slices row");
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO agent_run_daily_slices (
-               run_id, local_date, machine_id, session_id, active_ms, ui_wait_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(run_id, local_date) DO UPDATE SET
-               active_ms = excluded.active_ms,
-               ui_wait_ms = excluded.ui_wait_ms,
-               updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= agent_run_daily_slices.updated_at_ms`,
-          )
-          .bind(
-            asStr(sl.run_id, "slices.run_id"),
-            asStr(sl.local_date, "slices.local_date"),
-            asStr(sl.machine_id, "slices.machine_id"),
-            asStr(sl.session_id, "slices.session_id"),
-            asInt(sl.active_ms, "slices.active_ms", 0),
-            asInt(sl.ui_wait_ms, "slices.ui_wait_ms", 0),
-            asInt(sl.updated_at_ms, "slices.updated_at_ms"),
-          ),
-      );
-    }
+    for (const ds of dailyStats) {
+      if (!isRecord(ds)) throw new ValidationError("Invalid daily_stats row");
+      const agent = asOptStrDefault(ds.agent, "pi");
+      const lastEventMs = asOptInt(ds.last_event_ms);
+      if (lastEventMs !== null && lastEventMs > maxEventMs) maxEventMs = lastEventMs;
 
-    for (const pr of prompts) {
-      if (!isRecord(pr)) throw new ValidationError("Invalid prompt row");
       statements.push(
         db
           .prepare(
-            `INSERT OR IGNORE INTO prompts (
-               id, machine_id, session_id, local_date, source, delivery_mode,
-               char_count, image_count, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .bind(
-            asStr(pr.id, "prompts.id"),
-            asStr(pr.machine_id, "prompts.machine_id"),
-            asStr(pr.session_id, "prompts.session_id"),
-            asStr(pr.local_date, "prompts.local_date"),
-            asStr(pr.source, "prompts.source"),
-            asStr(pr.delivery_mode, "prompts.delivery_mode"),
-            asInt(pr.char_count, "prompts.char_count", 0),
-            asInt(pr.image_count, "prompts.image_count", 0),
-            asInt(pr.created_at_ms, "prompts.created_at_ms"),
-          ),
-      );
-    }
-
-    for (const l of llmCalls) {
-      if (!isRecord(l)) throw new ValidationError("Invalid llm_calls row");
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO llm_calls (
-               id, machine_id, session_id, local_date, source, provider, model_id,
-               selected_model, thinking_level, stop_reason,
-               input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-               reasoning_tokens, total_tokens,
-               cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total,
-               cost_from_provider, duration_ms, deduped, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               cost_input = excluded.cost_input,
-               cost_output = excluded.cost_output,
-               cost_cache_read = excluded.cost_cache_read,
-               cost_cache_write = excluded.cost_cache_write,
+            `INSERT INTO daily_stats (
+               local_date, machine_id, project_id, agent,
+               prompts, llm_calls,
+               input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
+               cost_total, active_ms, ui_wait_ms,
+               tool_calls, tool_leaf_calls, tool_errors,
+               last_event_ms, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(local_date, machine_id, project_id, agent) DO UPDATE SET
+               prompts = excluded.prompts,
+               llm_calls = excluded.llm_calls,
+               input_tokens = excluded.input_tokens,
+               output_tokens = excluded.output_tokens,
+               cache_read_tokens = excluded.cache_read_tokens,
+               cache_write_tokens = excluded.cache_write_tokens,
+               reasoning_tokens = excluded.reasoning_tokens,
+               total_tokens = excluded.total_tokens,
                cost_total = excluded.cost_total,
-               cost_from_provider = excluded.cost_from_provider
-             WHERE llm_calls.cost_total = 0 AND excluded.cost_total > 0`,
+               active_ms = excluded.active_ms,
+               ui_wait_ms = excluded.ui_wait_ms,
+               tool_calls = excluded.tool_calls,
+               tool_leaf_calls = excluded.tool_leaf_calls,
+               tool_errors = excluded.tool_errors,
+               last_event_ms = excluded.last_event_ms,
+               updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= daily_stats.updated_at_ms
+               AND (
+                 daily_stats.prompts != excluded.prompts
+                 OR daily_stats.llm_calls != excluded.llm_calls
+                 OR daily_stats.input_tokens != excluded.input_tokens
+                 OR daily_stats.output_tokens != excluded.output_tokens
+                 OR daily_stats.cache_read_tokens != excluded.cache_read_tokens
+                 OR daily_stats.cache_write_tokens != excluded.cache_write_tokens
+                 OR daily_stats.reasoning_tokens != excluded.reasoning_tokens
+                 OR daily_stats.total_tokens != excluded.total_tokens
+                 OR ABS(daily_stats.cost_total - excluded.cost_total) > 1e-12
+                 OR daily_stats.active_ms != excluded.active_ms
+                 OR daily_stats.ui_wait_ms != excluded.ui_wait_ms
+                 OR daily_stats.tool_calls != excluded.tool_calls
+                 OR daily_stats.tool_leaf_calls != excluded.tool_leaf_calls
+                 OR daily_stats.tool_errors != excluded.tool_errors
+                 OR daily_stats.last_event_ms IS NOT excluded.last_event_ms
+               )`,
           )
           .bind(
-            asStr(l.id, "llm_calls.id"),
-            asStr(l.machine_id, "llm_calls.machine_id"),
-            asStr(l.session_id, "llm_calls.session_id"),
-            asStr(l.local_date, "llm_calls.local_date"),
-            asStr(l.source, "llm_calls.source"),
-            asStr(l.provider, "llm_calls.provider"),
-            asStr(l.model_id, "llm_calls.model_id"),
-            asOptStr(l.selected_model),
-            asOptStr(l.thinking_level),
-            asOptStr(l.stop_reason),
-            asInt(l.input_tokens, "llm_calls.input_tokens", 0),
-            asInt(l.output_tokens, "llm_calls.output_tokens", 0),
-            asInt(l.cache_read_tokens, "llm_calls.cache_read_tokens", 0),
-            asInt(l.cache_write_tokens, "llm_calls.cache_write_tokens", 0),
-            asInt(l.reasoning_tokens, "llm_calls.reasoning_tokens", 0),
-            asInt(l.total_tokens, "llm_calls.total_tokens", 0),
-            asNum(l.cost_input),
-            asNum(l.cost_output),
-            asNum(l.cost_cache_read),
-            asNum(l.cost_cache_write),
-            asNum(l.cost_total),
-            asInt(l.cost_from_provider, "llm_calls.cost_from_provider", 0),
-            asOptInt(l.duration_ms),
-            asInt(l.deduped, "llm_calls.deduped", 0),
-            asInt(l.created_at_ms, "llm_calls.created_at_ms"),
+            asStr(ds.local_date, "daily_stats.local_date"),
+            asStr(ds.machine_id, "daily_stats.machine_id"),
+            asStr(ds.project_id, "daily_stats.project_id"),
+            agent,
+            asInt(ds.prompts, "daily_stats.prompts", 0),
+            asInt(ds.llm_calls, "daily_stats.llm_calls", 0),
+            asInt(ds.input_tokens, "daily_stats.input_tokens", 0),
+            asInt(ds.output_tokens, "daily_stats.output_tokens", 0),
+            asInt(ds.cache_read_tokens, "daily_stats.cache_read_tokens", 0),
+            asInt(ds.cache_write_tokens, "daily_stats.cache_write_tokens", 0),
+            asInt(ds.reasoning_tokens, "daily_stats.reasoning_tokens", 0),
+            asInt(ds.total_tokens, "daily_stats.total_tokens", 0),
+            asNum(ds.cost_total),
+            asInt(ds.active_ms, "daily_stats.active_ms", 0),
+            asInt(ds.ui_wait_ms, "daily_stats.ui_wait_ms", 0),
+            asInt(ds.tool_calls, "daily_stats.tool_calls", 0),
+            asInt(ds.tool_leaf_calls, "daily_stats.tool_leaf_calls", 0),
+            asInt(ds.tool_errors, "daily_stats.tool_errors", 0),
+            lastEventMs,
+            asInt(ds.updated_at_ms, "daily_stats.updated_at_ms"),
           ),
       );
     }
 
-    for (const t of toolCalls) {
-      if (!isRecord(t)) throw new ValidationError("Invalid tool_calls row");
+    for (const dm of dailyModelStats) {
+      if (!isRecord(dm)) throw new ValidationError("Invalid daily_model_stats row");
+      const agent = asOptStrDefault(dm.agent, "pi");
+      const thinkingLevel = asOptStrDefault(dm.thinking_level, "default");
+
       statements.push(
         db
           .prepare(
-            `INSERT OR IGNORE INTO tool_calls (
-               id, machine_id, session_id, local_date, tool_call_id,
-               parent_tool_call_id, tool_name, duration_ms, is_error, blocked, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO daily_model_stats (
+               local_date, machine_id, project_id, agent,
+               provider, model_id, thinking_level,
+               calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+               reasoning_tokens, total_tokens, cost_total, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(local_date, machine_id, project_id, agent, provider, model_id, thinking_level) DO UPDATE SET
+               calls = excluded.calls,
+               input_tokens = excluded.input_tokens,
+               output_tokens = excluded.output_tokens,
+               cache_read_tokens = excluded.cache_read_tokens,
+               cache_write_tokens = excluded.cache_write_tokens,
+               reasoning_tokens = excluded.reasoning_tokens,
+               total_tokens = excluded.total_tokens,
+               cost_total = excluded.cost_total,
+               updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= daily_model_stats.updated_at_ms
+               AND (
+                 daily_model_stats.calls != excluded.calls
+                 OR daily_model_stats.input_tokens != excluded.input_tokens
+                 OR daily_model_stats.output_tokens != excluded.output_tokens
+                 OR daily_model_stats.cache_read_tokens != excluded.cache_read_tokens
+                 OR daily_model_stats.cache_write_tokens != excluded.cache_write_tokens
+                 OR daily_model_stats.reasoning_tokens != excluded.reasoning_tokens
+                 OR daily_model_stats.total_tokens != excluded.total_tokens
+                 OR ABS(daily_model_stats.cost_total - excluded.cost_total) > 1e-12
+               )`,
           )
           .bind(
-            asStr(t.id, "tool_calls.id"),
-            asStr(t.machine_id, "tool_calls.machine_id"),
-            asStr(t.session_id, "tool_calls.session_id"),
-            asStr(t.local_date, "tool_calls.local_date"),
-            asStr(t.tool_call_id, "tool_calls.tool_call_id"),
-            asOptStr(t.parent_tool_call_id),
-            asStr(t.tool_name, "tool_calls.tool_name"),
-            asOptInt(t.duration_ms),
-            asInt(t.is_error, "tool_calls.is_error", 0),
-            asInt(t.blocked, "tool_calls.blocked", 0),
-            asInt(t.created_at_ms, "tool_calls.created_at_ms"),
+            asStr(dm.local_date, "daily_model_stats.local_date"),
+            asStr(dm.machine_id, "daily_model_stats.machine_id"),
+            asStr(dm.project_id, "daily_model_stats.project_id"),
+            agent,
+            asStr(dm.provider, "daily_model_stats.provider"),
+            asStr(dm.model_id, "daily_model_stats.model_id"),
+            thinkingLevel,
+            asInt(dm.calls, "daily_model_stats.calls", 0),
+            asInt(dm.input_tokens, "daily_model_stats.input_tokens", 0),
+            asInt(dm.output_tokens, "daily_model_stats.output_tokens", 0),
+            asInt(dm.cache_read_tokens, "daily_model_stats.cache_read_tokens", 0),
+            asInt(dm.cache_write_tokens, "daily_model_stats.cache_write_tokens", 0),
+            asInt(dm.reasoning_tokens, "daily_model_stats.reasoning_tokens", 0),
+            asInt(dm.total_tokens, "daily_model_stats.total_tokens", 0),
+            asNum(dm.cost_total),
+            asInt(dm.updated_at_ms, "daily_model_stats.updated_at_ms"),
           ),
       );
     }
 
-    for (const ev of telemetryEvents) {
-      if (!isRecord(ev)) throw new ValidationError("Invalid telemetry_events row");
+    for (const dt of dailyToolStats) {
+      if (!isRecord(dt)) throw new ValidationError("Invalid daily_tool_stats row");
+      const agent = asOptStrDefault(dt.agent, "pi");
+
       statements.push(
         db
           .prepare(
-            `INSERT OR IGNORE INTO telemetry_events (
-               id, machine_id, session_id, local_date, event_type, metadata_json, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO daily_tool_stats (
+               local_date, machine_id, project_id, agent, tool_name,
+               total_calls, leaf_calls, nested_calls, errors, blocked,
+               duration_ms_sum, duration_count, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(local_date, machine_id, project_id, agent, tool_name) DO UPDATE SET
+               total_calls = excluded.total_calls,
+               leaf_calls = excluded.leaf_calls,
+               nested_calls = excluded.nested_calls,
+               errors = excluded.errors,
+               blocked = excluded.blocked,
+               duration_ms_sum = excluded.duration_ms_sum,
+               duration_count = excluded.duration_count,
+               updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= daily_tool_stats.updated_at_ms
+               AND (
+                 daily_tool_stats.total_calls != excluded.total_calls
+                 OR daily_tool_stats.leaf_calls != excluded.leaf_calls
+                 OR daily_tool_stats.nested_calls != excluded.nested_calls
+                 OR daily_tool_stats.errors != excluded.errors
+                 OR daily_tool_stats.blocked != excluded.blocked
+                 OR daily_tool_stats.duration_ms_sum != excluded.duration_ms_sum
+                 OR daily_tool_stats.duration_count != excluded.duration_count
+               )`,
           )
           .bind(
-            asStr(ev.id, "telemetry_events.id"),
-            asStr(ev.machine_id, "telemetry_events.machine_id"),
-            asOptStr(ev.session_id),
-            asStr(ev.local_date, "telemetry_events.local_date"),
-            asStr(ev.event_type, "telemetry_events.event_type"),
-            asOptStr(ev.metadata_json),
-            asInt(ev.created_at_ms, "telemetry_events.created_at_ms"),
+            asStr(dt.local_date, "daily_tool_stats.local_date"),
+            asStr(dt.machine_id, "daily_tool_stats.machine_id"),
+            asStr(dt.project_id, "daily_tool_stats.project_id"),
+            agent,
+            asStr(dt.tool_name, "daily_tool_stats.tool_name"),
+            asInt(dt.total_calls, "daily_tool_stats.total_calls", 0),
+            asInt(dt.leaf_calls, "daily_tool_stats.leaf_calls", 0),
+            asInt(dt.nested_calls, "daily_tool_stats.nested_calls", 0),
+            asInt(dt.errors, "daily_tool_stats.errors", 0),
+            asInt(dt.blocked, "daily_tool_stats.blocked", 0),
+            asInt(dt.duration_ms_sum, "daily_tool_stats.duration_ms_sum", 0),
+            asInt(dt.duration_count, "daily_tool_stats.duration_count", 0),
+            asInt(dt.updated_at_ms, "daily_tool_stats.updated_at_ms"),
           ),
       );
     }
 
+    let anyChanged = false;
     for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK) {
-      await db.batch(statements.slice(i, i + D1_BATCH_CHUNK));
+      const results = await db.batch(statements.slice(i, i + D1_BATCH_CHUNK));
+      if (!anyChanged && results.some((r) => (r.meta?.changes ?? 0) > 0)) {
+        anyChanged = true;
+      }
+    }
+
+    if (anyChanged) {
+      const metaStatements: D1PreparedStatement[] = [
+        db.prepare(
+          `INSERT INTO sync_meta (key, value_int) VALUES ('data_version', 1)
+           ON CONFLICT(key) DO UPDATE SET value_int = sync_meta.value_int + 1`,
+        ),
+      ];
+      if (maxEventMs > 0) {
+        metaStatements.push(
+          db
+            .prepare(
+              `INSERT INTO sync_meta (key, value_int) VALUES ('last_event_ms', ?)
+               ON CONFLICT(key) DO UPDATE SET value_int = MAX(sync_meta.value_int, excluded.value_int)
+               WHERE excluded.value_int > sync_meta.value_int`,
+            )
+            .bind(maxEventMs),
+        );
+      }
+      await db.batch(metaStatements);
     }
 
     return Response.json({
       ok: true,
+      version: 2,
       applied: {
         projects: projects.length,
         sessions: sessions.length,
-        agent_runs: agentRuns.length,
-        agent_run_daily_slices: slices.length,
-        prompts: prompts.length,
-        llm_calls: llmCalls.length,
-        tool_calls: toolCalls.length,
-        telemetry_events: telemetryEvents.length,
+        clear_days: clearDays.length,
+        session_days: sessionDays.length,
+        daily_stats: dailyStats.length,
+        daily_model_stats: dailyModelStats.length,
+        daily_tool_stats: dailyToolStats.length,
       },
     });
   } catch (err) {
