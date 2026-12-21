@@ -33,6 +33,10 @@ export interface TokenCountsForPricing {
   cacheWriteTokens: number;
 }
 
+export interface EstimateOptions {
+  createdAtMs?: number;
+}
+
 /**
  * Fallback API rates (USD per 1M tokens) used only when no entry is found in
  * `models-store.json` or config `pricing` overrides.
@@ -48,8 +52,69 @@ const BUILTIN_RATES: Record<string, ModelPriceRate> = {
   "claude-haiku-5-5": { input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1 },
 };
 
-const SKIP_PROVIDERS = new Set(["opencode-go"]);
+/**
+ * Provider-scoped fallback rates (never indexed under bare model IDs so they
+ * cannot collide with direct provider rates).
+ */
+const BUILTIN_PROVIDER_RATES: Record<string, Record<string, ModelPriceRate>> = {
+  "opencode-go": {
+    "deepseek-v4.1-flash": { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 },
+    "deepseek-v4-pro": { input: 0.66, output: 1.98, cacheRead: 0.022, cacheWrite: 0 },
+    "glm-5.3": { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 },
+    "glm-5.4": { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 },
+    "kimi-k3.1-pro": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2 },
+    "mimo-v2.6-pro": { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
+    "gpt-6-luna": {
+      input: 0.1,
+      output: 0.5,
+      cacheRead: 0.01,
+      cacheWrite: 0.125,
+      tiers: [{ inputTokensAbove: 272_000, input: 0.2, output: 0.75, cacheRead: 0.02, cacheWrite: 0.25 }],
+    },
+  },
+};
+
+/**
+ * Providers whose models use custom/subscription metering rates and must only
+ * match when explicitly queried with that provider prefix (never as bare IDs).
+ */
+const PROVIDER_SCOPED_ONLY = new Set(["opencode-go"]);
 const PROVIDER_PRIORITY = ["google", "anthropic", "openai", "openrouter"];
+
+/**
+ * DeepSeek official peak windows applied by OpenCode Go:
+ * 01:00–04:00 UTC and 06:00–10:00 UTC, Monday through Friday (2x base rates).
+ */
+export function isDeepSeekPeakUtc(timestampMs: number): boolean {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return false;
+  const dt = new Date(timestampMs);
+  const day = dt.getUTCDay(); // 0 = Sun, 1..5 = Mon..Fri, 6 = Sat
+  if (day === 0 || day === 6) return false;
+  const hour = dt.getUTCHours();
+  return (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
+}
+
+export function getProviderPriceMultiplier(
+  provider: string,
+  modelId: string,
+  createdAtMs?: number,
+): number {
+  if (createdAtMs === undefined || !Number.isFinite(createdAtMs) || createdAtMs <= 0) {
+    return 1;
+  }
+  const cleanProvider = provider.trim().toLowerCase();
+  const cleanModel = modelId.trim().toLowerCase();
+  if (
+    cleanProvider === "opencode-go" &&
+    (cleanModel.startsWith("deepseek-") || cleanModel.startsWith("deepseek/")) &&
+    !cleanModel.endsWith("-free") &&
+    !cleanModel.endsWith(":free") &&
+    !cleanModel.endsWith("-fast")
+  ) {
+    return isDeepSeekPeakUtc(createdAtMs) ? 2 : 1;
+  }
+  return 1;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -104,6 +169,15 @@ function indexKeysForId(rawId: string): string[] {
   return Array.from(keys);
 }
 
+function providerScopedKeys(providerName: string, rawId: string): string[] {
+  const cleanProvider = providerName.trim().toLowerCase();
+  const cleanId = rawId.trim().toLowerCase();
+  if (!cleanProvider || !cleanId) return [];
+  const keys = new Set<string>([`${cleanProvider}/${cleanId}`]);
+  keys.add(`${cleanProvider}/${cleanId.replace(/\./g, "-")}`);
+  return Array.from(keys);
+}
+
 export class PricingCatalog {
   private readonly rates = new Map<string, ModelPriceRate>();
 
@@ -138,6 +212,15 @@ export class PricingCatalog {
           }
         }
       }
+      for (const [providerName, models] of Object.entries(BUILTIN_PROVIDER_RATES)) {
+        for (const [modelId, rate] of Object.entries(models)) {
+          for (const k of providerScopedKeys(providerName, modelId)) {
+            if (!this.rates.has(k)) {
+              this.rates.set(k, rate);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -150,15 +233,19 @@ export class PricingCatalog {
     }
     if (!isRecord(data)) return;
 
-    const allProviders = Object.keys(data).filter((p) => !SKIP_PROVIDERS.has(p));
+    const allProviders = Object.keys(data);
+    const regularProviders = allProviders.filter((p) => !PROVIDER_SCOPED_ONLY.has(p));
+    const scopedProviders = allProviders.filter((p) => PROVIDER_SCOPED_ONLY.has(p)).sort();
     const orderedProviders = [
-      ...PROVIDER_PRIORITY.filter((p) => allProviders.includes(p)),
-      ...allProviders.filter((p) => !PROVIDER_PRIORITY.includes(p)).sort(),
+      ...PROVIDER_PRIORITY.filter((p) => regularProviders.includes(p)),
+      ...regularProviders.filter((p) => !PROVIDER_PRIORITY.includes(p)).sort(),
+      ...scopedProviders,
     ];
 
     for (const providerName of orderedProviders) {
       const section = data[providerName];
       if (!isRecord(section) || !Array.isArray(section.models)) continue;
+      const scopedOnly = PROVIDER_SCOPED_ONLY.has(providerName);
 
       for (const entry of section.models) {
         if (!isRecord(entry) || typeof entry.id !== "string") continue;
@@ -168,14 +255,17 @@ export class PricingCatalog {
         const rate = parseRate(entry.cost);
         if (!rate) continue;
 
-        for (const k of indexKeysForId(id)) {
-          if (!this.rates.has(k)) {
-            this.rates.set(k, rate);
+        if (!scopedOnly) {
+          for (const k of indexKeysForId(id)) {
+            if (!this.rates.has(k)) {
+              this.rates.set(k, rate);
+            }
           }
         }
-        const qualified = `${providerName.toLowerCase()}/${id.toLowerCase()}`;
-        if (!this.rates.has(qualified)) {
-          this.rates.set(qualified, rate);
+        for (const qualified of providerScopedKeys(providerName, id)) {
+          if (!this.rates.has(qualified)) {
+            this.rates.set(qualified, rate);
+          }
         }
       }
     }
@@ -183,7 +273,7 @@ export class PricingCatalog {
 
   lookup(provider: string, modelId: string): ModelPriceRate | null {
     const cleanModel = modelId.trim().toLowerCase();
-    if (!cleanModel) return null;
+    if (!cleanModel || cleanModel.endsWith("-free") || cleanModel.endsWith(":free")) return null;
     const cleanProvider = provider.trim().toLowerCase();
     const candidates = [
       cleanProvider ? `${cleanProvider}/${cleanModel}` : "",
@@ -203,6 +293,7 @@ export class PricingCatalog {
     provider: string,
     modelId: string,
     tokens: TokenCountsForPricing,
+    opts?: EstimateOptions,
   ): EstimatedCost | null {
     const inp = Math.max(0, tokens.inputTokens);
     const outp = Math.max(0, tokens.outputTokens);
@@ -223,10 +314,11 @@ export class PricingCatalog {
       }
     }
 
-    const costInput = (inp / 1_000_000) * active.input;
-    const costOutput = (outp / 1_000_000) * active.output;
-    const costCacheRead = (cread / 1_000_000) * active.cacheRead;
-    const costCacheWrite = (cwrite / 1_000_000) * active.cacheWrite;
+    const multiplier = getProviderPriceMultiplier(provider, modelId, opts?.createdAtMs);
+    const costInput = (inp / 1_000_000) * active.input * multiplier;
+    const costOutput = (outp / 1_000_000) * active.output * multiplier;
+    const costCacheRead = (cread / 1_000_000) * active.cacheRead * multiplier;
+    const costCacheWrite = (cwrite / 1_000_000) * active.cacheWrite * multiplier;
     const costTotal = costInput + costOutput + costCacheRead + costCacheWrite;
     if (costTotal <= 0) return null;
 
