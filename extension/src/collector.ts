@@ -212,6 +212,7 @@ export class TelemetryCollector {
       id: rawSessionId,
       machine_id: cfg.machineId,
       project_id: project.id,
+      agent: "pi",
       mode: ctx.mode,
       git_branch: project.gitBranch,
       session_name: ctx.sessionManager.getSessionName() ?? null,

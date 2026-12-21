@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { TelemetryCollector } from "../src/collector.ts";
 import { registerTelemetryCommand } from "../src/command.ts";
@@ -23,6 +24,7 @@ function makeConfig(dir: string, overrides: Partial<TelemetryConfig> = {}): Tele
   return {
     enabled: true,
     dbPath: join(dir, "telemetry.sqlite"),
+    configPath: join(dir, "telemetry.json"),
     machineId: "test-machine-1",
     heartbeatIntervalMs: 20_000,
     syncEnabled: false,
@@ -142,16 +144,161 @@ class MockPiHarness {
 }
 
 describe("Pi Telemetry Extension", () => {
-  it("keeps shared SQLite schema identical to D1 migration 0001_initial.sql", () => {
-    const d1Sql = readFileSync(new URL("../../app/migrations/0001_initial.sql", import.meta.url), "utf8");
-    const stripComments = (sql: string) =>
-      sql
-        .split("\n")
-        .filter((line) => !line.trim().startsWith("--"))
-        .join("\n")
-        .trim();
-    assert.equal(stripComments(SHARED_SCHEMA_SQL), stripComments(d1Sql));
+  it("keeps shared SQLite schema identical to D1 migrations 0001 + 0002", () => {
+    const mig1 = readFileSync(new URL("../../app/migrations/0001_initial.sql", import.meta.url), "utf8");
+    const mig2 = readFileSync(new URL("../../app/migrations/0002_add_agent.sql", import.meta.url), "utf8");
     assert.doesNotMatch(SHARED_SCHEMA_SQL, /\bPRAGMA\b/i);
+
+    const inspectSchema = (sqls: string[]) => {
+      const db = new DatabaseSync(":memory:");
+      try {
+        for (const s of sqls) db.exec(s);
+        const tables = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all() as Array<{ name: string }>;
+        const cols: Record<string, Array<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>> = {};
+        for (const t of tables) {
+          cols[t.name] = (db.prepare(`PRAGMA table_info(${t.name})`).all() as Array<{
+            name: string;
+            type: string;
+            notnull: number;
+            dflt_value: string | null;
+            pk: number;
+          }>).map(({ name, type, notnull, dflt_value, pk }) => ({ name, type, notnull, dflt_value, pk }));
+        }
+        const indexes = (
+          db.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{
+            name: string;
+            tbl_name: string;
+          }>
+        );
+        return { cols, indexes };
+      } finally {
+        db.close();
+      }
+    };
+
+    assert.deepEqual(inspectSchema([SHARED_SCHEMA_SQL]), inspectSchema([mig1, mig2]));
+  });
+
+  it("migrates v1 SQLite database to v2 and drains parent tables before child tables during sync", () => {
+    const dir = makeTempDir();
+    try {
+      const dbPath = join(dir, "legacy-v1.sqlite");
+      const mig1 = readFileSync(new URL("../../app/migrations/0001_initial.sql", import.meta.url), "utf8");
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+        CREATE TABLE sync_state (
+          table_name TEXT PRIMARY KEY,
+          cursor_ms INTEGER NOT NULL DEFAULT 0,
+          cursor_id TEXT NOT NULL DEFAULT '',
+          last_synced_at_ms INTEGER,
+          last_error TEXT
+        );
+      `);
+      legacy.exec(mig1);
+      legacy.prepare("INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)").run(1000);
+      legacy.prepare("INSERT INTO projects (id, machine_id, name, root_path, created_at_ms, updated_at_ms) VALUES ('p0', 'm1', 'proj', '/tmp/p', 1000, 1000)").run();
+      legacy.prepare("INSERT INTO sessions (id, machine_id, project_id, mode, started_at_ms, updated_at_ms) VALUES ('s0', 'm1', 'p0', 'tui', 1000, 1000)").run();
+      legacy.close();
+
+      const db = new TelemetryDb(dbPath);
+      const sessRow = db.db.prepare("SELECT agent FROM sessions WHERE id = 's0'").get() as { agent: string };
+      assert.equal(sessRow.agent, "pi");
+      const versions = (db.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>).map((r) => r.version);
+      assert.deepEqual(versions, [1, 2]);
+      db.setHookState("test:k", { ok: true }, 2000);
+      assert.deepEqual(db.getHookState("test:k"), { ok: true });
+      db.setImporterCursor("imp:k", { pos: 42 }, 2000);
+      assert.deepEqual(db.getImporterCursor("imp:k"), { pos: 42 });
+
+      // Add 3 projects + 3 sessions + 3 prompts; with limitPerTable=2, projects must drain first.
+      for (let i = 1; i <= 3; i++) {
+        db.upsertProject({
+          id: `p${i}`,
+          machine_id: "m1",
+          name: `proj-${i}`,
+          root_path: `/tmp/p${i}`,
+          repo_remote: null,
+          created_at_ms: 2000 + i,
+          updated_at_ms: 2000 + i,
+        });
+        db.upsertSession({
+          id: `s${i}`,
+          machine_id: "m1",
+          project_id: `p${i}`,
+          agent: i === 2 ? "claude-code" : "opencode",
+          mode: "tui",
+          git_branch: null,
+          session_name: null,
+          is_subagent: 0,
+          parent_session_id: null,
+          is_ephemeral: 0,
+          started_at_ms: 2000 + i,
+          ended_at_ms: null,
+          updated_at_ms: 2000 + i,
+        });
+        db.insertPrompt({
+          id: `pr${i}`,
+          machine_id: "m1",
+          session_id: `s${i}`,
+          local_date: "2026-12-21",
+          source: "interactive",
+          delivery_mode: "normal",
+          char_count: 5,
+          image_count: 0,
+          created_at_ms: 2000 + i,
+        });
+      }
+
+      const b1 = db.getPendingSyncBatch(2);
+      assert.equal(b1.payload.projects.length, 2);
+      assert.equal(b1.payload.sessions.length, 0);
+      assert.equal(b1.payload.prompts.length, 0);
+      db.advanceSyncCursors(b1.cursors, 3000);
+
+      const b2 = db.getPendingSyncBatch(2);
+      assert.equal(b2.payload.projects.length, 2);
+      assert.equal(b2.payload.sessions.length, 0);
+      db.advanceSyncCursors(b2.cursors, 3001);
+
+      const b3 = db.getPendingSyncBatch(2);
+      assert.equal(b3.payload.projects.length, 0);
+      assert.equal(b3.payload.sessions.length, 2);
+      assert.equal(b3.payload.prompts.length, 0);
+      db.advanceSyncCursors(b3.cursors, 3002);
+
+      const b4 = db.getPendingSyncBatch(2);
+      assert.equal(b4.payload.sessions.length, 2);
+      assert.equal(b4.payload.prompts.length, 0);
+      db.advanceSyncCursors(b4.cursors, 3003);
+
+      const b5 = db.getPendingSyncBatch(2);
+      assert.equal(b5.payload.prompts.length, 2);
+
+      // Rewind sync cursor when an older out-of-order row arrives; ignore newer timestamps.
+      db.advanceSyncCursors({ prompts: { cursorMs: 5000, cursorId: "z" } }, 4000);
+      db.rewindSyncCursor("prompts", 6000);
+      let promptState = db.getSyncStates().find((s) => s.table_name === "prompts")!;
+      assert.equal(promptState.cursor_ms, 5000);
+      assert.equal(promptState.cursor_id, "z");
+
+      db.rewindSyncCursor("prompts", 2002);
+      promptState = db.getSyncStates().find((s) => s.table_name === "prompts")!;
+      assert.equal(promptState.cursor_ms, 2001);
+      assert.equal(promptState.cursor_id, "");
+
+      db.resetAllSyncCursors();
+      for (const s of db.getSyncStates()) {
+        assert.equal(s.cursor_ms, 0);
+        assert.equal(s.cursor_id, "");
+      }
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("is 100% LLM-invisible and opens zero DB files on factory registration", () => {
@@ -667,7 +814,7 @@ describe("Pi Telemetry Extension", () => {
       // Run /telemetry today and verify output arrives via ui.notify without leaking to LLM.
       await harness.commands.get("telemetry").handler("today", ctx);
       assert.equal(harness.notifications.length, 1);
-      assert.match(harness.notifications[0].message, /Pi Telemetry · Today/);
+      assert.match(harness.notifications[0].message, /Agent Telemetry · Today/);
 
       await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
     } finally {

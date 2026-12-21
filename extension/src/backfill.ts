@@ -874,6 +874,7 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
             id: sessionId,
             machine_id: options.machineId,
             project_id: project.id,
+            agent: "pi",
             mode: isSubagent ? "print" : "tui",
             git_branch: project.gitBranch,
             session_name: sessionName,

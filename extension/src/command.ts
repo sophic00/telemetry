@@ -1,6 +1,7 @@
 import type { TelemetryCollector } from "./collector.ts";
 import type { AutocompleteItem, ExtensionAPI } from "./pi-types.ts";
 import {
+  getAgentsBreakdown,
   getModelsBreakdown,
   getPeriodSummary,
   getProjectsBreakdown,
@@ -12,6 +13,7 @@ const SUBCOMMANDS: AutocompleteItem[] = [
   { value: "today", label: "today", description: "Today's prompts, tokens, cost, and agent hours" },
   { value: "week", label: "week", description: "Trailing 7 days summary" },
   { value: "month", label: "month", description: "Trailing 30 days summary" },
+  { value: "agents", label: "agents", description: "Totals grouped by coding agent (Pi, Claude Code, Antigravity, OpenCode)" },
   { value: "projects", label: "projects", description: "Totals grouped by project" },
   { value: "models", label: "models", description: "Totals grouped by provider & model" },
   { value: "tools", label: "tools", description: "Tool usage, nested codemode calls, and errors" },
@@ -53,7 +55,7 @@ function padRow(cols: string[], widths: number[]): string {
 
 export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryCollector): void {
   pi.registerCommand("telemetry", {
-    description: "Inspect local Pi telemetry and sync to Cloudflare D1",
+    description: "Inspect local agent telemetry and sync to Cloudflare D1",
     getArgumentCompletions: (prefix) => {
       const clean = prefix.trim().toLowerCase();
       const matches = SUBCOMMANDS.filter((item) => item.label.startsWith(clean));
@@ -63,7 +65,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
       const sub = (args.trim().split(/\s+/)[0] || "today").toLowerCase();
       const cfg = collector.getConfig();
       if (!cfg.enabled) {
-        ctx.ui.notify("Telemetry is disabled (PI_TELEMETRY_ENABLED=false).", "warning");
+        ctx.ui.notify("Telemetry is disabled (AGENT_TELEMETRY_ENABLED / PI_TELEMETRY_ENABLED=false).", "warning");
         return;
       }
 
@@ -82,12 +84,37 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
           const cachePct = cacheDenom > 0 ? `${((s.cacheReadTokens / cacheDenom) * 100).toFixed(1)}%` : "0.0%";
           const errPct = s.toolCalls > 0 ? `${((s.toolErrors / s.toolCalls) * 100).toFixed(1)}%` : "0.0%";
           const lines = [
-            `Pi Telemetry · ${s.label}`,
+            `Agent Telemetry · ${s.label}`,
             `  Prompts: ${fmtInt(s.prompts)} (${fmtInt(s.sessions)} sessions)`,
             `  Tokens : ${fmtTokens(s.totalTokens)} total (in ${fmtTokens(s.inputTokens)} · out ${fmtTokens(s.outputTokens)} · cache ${fmtTokens(s.cacheReadTokens)}, ${cachePct} hit)`,
             `  Cost   : ${fmtCost(s.costTotal)} (${fmtInt(s.llmCalls)} LLM calls)`,
             `  Hours  : ${fmtHours(s.activeMs)} active (excluded ${fmtHours(s.uiWaitMs)} UI wait)`,
             `  Tools  : ${fmtInt(s.toolLeafCalls)} leaf / ${fmtInt(s.toolCalls)} total (${errPct} errors)`,
+          ];
+          ctx.ui.notify(lines.join("\n"), "info");
+          return;
+        }
+
+        case "agents": {
+          const rows = getAgentsBreakdown(db);
+          if (rows.length === 0) {
+            ctx.ui.notify("No agent telemetry recorded yet.", "info");
+            return;
+          }
+          const tableRows = rows.map((r) => [
+            r.agent.slice(0, 14),
+            fmtInt(r.sessions),
+            fmtInt(r.prompts),
+            fmtTokens(r.totalTokens),
+            fmtHours(r.activeMs),
+            fmtCost(r.costTotal),
+            fmtInt(r.toolCalls),
+          ]);
+          const widths = [14, 5, 7, 8, 7, 8, 6];
+          const lines = [
+            "Agent Telemetry · By Agent",
+            padRow(["Agent", "Sess", "Prompts", "Tokens", "Hours", "Cost", "Tools"], widths),
+            ...tableRows.map((r) => padRow(r, widths)),
           ];
           ctx.ui.notify(lines.join("\n"), "info");
           return;
@@ -109,7 +136,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
           ]);
           const widths = [26, 5, 7, 8, 7, 8];
           const lines = [
-            "Pi Telemetry · By Project",
+            "Agent Telemetry · By Project",
             padRow(["Project", "Sess", "Prompts", "Tokens", "Hours", "Cost"], widths),
             ...tableRows.map((r) => padRow(r, widths)),
           ];
@@ -132,7 +159,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
           ]);
           const widths = [32, 6, 8, 8, 8];
           const lines = [
-            "Pi Telemetry · By Model (all thinking levels combined)",
+            "Agent Telemetry · By Model (all thinking levels combined)",
             padRow(["Model", "Calls", "Tokens", "Reason", "Cost"], widths),
             ...tableRows.map((r) => padRow(r, widths)),
           ];
@@ -156,7 +183,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
           ]);
           const widths = [24, 6, 6, 5, 5, 8];
           const lines = [
-            `Pi Telemetry · By Tool (leaf ${fmtInt(totals.leafCalls)} · total ${fmtInt(totals.totalCalls)} · nested ${fmtInt(totals.nestedCalls)})`,
+            `Agent Telemetry · By Tool (leaf ${fmtInt(totals.leafCalls)} · total ${fmtInt(totals.totalCalls)} · nested ${fmtInt(totals.nestedCalls)})`,
             padRow(["Tool", "Leaf", "Nest", "Err", "Blk", "Avg"], widths),
             ...tableRows.map((r) => padRow(r, widths)),
           ];
@@ -173,7 +200,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
             ? new Date(st.sync.lastSyncedAtMs).toISOString()
             : "never";
           const lines = [
-            "Pi Telemetry · Status",
+            "Agent Telemetry · Status",
             `  DB      : ${st.dbPath}`,
             `  Machine : ${st.machineId}`,
             `  Rows    : ${fmtInt(st.counts.projects)} projects · ${fmtInt(st.counts.sessions)} sessions · ${fmtInt(st.counts.prompts)} prompts · ${fmtInt(st.counts.llmCalls)} LLM calls · ${fmtInt(st.counts.toolCalls)} tools`,
@@ -211,7 +238,7 @@ export function registerTelemetryCommand(pi: ExtensionAPI, collector: TelemetryC
 
         default:
           ctx.ui.notify(
-            "Usage: /telemetry [today|week|month|projects|models|tools|status|sync]",
+            "Usage: /telemetry [today|week|month|agents|projects|models|tools|status|sync]",
             "warning",
           );
       }
