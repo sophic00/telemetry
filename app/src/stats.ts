@@ -55,15 +55,19 @@ export function parseStatsFilter(url: URL, nowMs = Date.now()): StatsFilter {
   };
 }
 
-function buildWhere(
+function buildRollupFilter(
   filter: StatsFilter,
-  dateExpr: string,
-): { sql: string; params: unknown[] } {
+  alias: string,
+  options: { includeDate?: boolean; forceJoinProjects?: boolean } = {},
+): { joinSql: string; whereSql: string; params: unknown[] } {
+  const includeDate = options.includeDate ?? true;
+  const joinSql = options.forceJoinProjects || filter.project ? `JOIN projects p ON p.id = ${alias}.project_id` : "";
+
   const clauses: string[] = [];
   const params: unknown[] = [];
 
-  if (filter.startDate && filter.endDate) {
-    clauses.push(`${dateExpr} >= ? AND ${dateExpr} <= ?`);
+  if (includeDate && filter.startDate && filter.endDate) {
+    clauses.push(`${alias}.local_date >= ? AND ${alias}.local_date <= ?`);
     params.push(filter.startDate, filter.endDate);
   }
   if (filter.project) {
@@ -71,163 +75,79 @@ function buildWhere(
     params.push(filter.project);
   }
   if (filter.agent) {
-    clauses.push("s.agent = ?");
+    clauses.push(`${alias}.agent = ?`);
     params.push(filter.agent);
   }
+
   return {
-    sql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+    joinSql,
+    whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
     params,
   };
 }
 
-export async function getSummary(db: D1Database, filter: StatsFilter) {
-  const promptWhere = buildWhere(filter, "pr.local_date");
-  const llmWhere = buildWhere(filter, "l.local_date");
-  const sliceWhere = buildWhere(filter, "sl.local_date");
-  const toolWhere = buildWhere(filter, "t.local_date");
+function andClause(whereSql: string, extra: string): string {
+  return whereSql ? `${whereSql} AND ${extra}` : `WHERE ${extra}`;
+}
 
-  const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
+export async function getDataVersion(db: D1Database): Promise<number> {
+  const row = await db
+    .prepare("SELECT value_int FROM sync_meta WHERE key = 'data_version'")
+    .first<{ value_int: number }>();
+  return row?.value_int ?? 0;
+}
 
-  const [promptStats, llmStats, sliceStats, toolStats, lastSyncRow, dailyPrompts, dailyLlm, dailySlices, dailyTools, projectList, agentList] =
-    await Promise.all([
-      db
-        .prepare(
-          `SELECT COUNT(*) AS prompts, COUNT(DISTINCT pr.session_id) AS sessions
-           FROM prompts pr
-           JOIN sessions s ON s.id = pr.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${promptWhere.sql}`,
-        )
-        .bind(...promptWhere.params)
-        .first<{ prompts: number; sessions: number }>(),
-      db
-        .prepare(
-          `SELECT
-             COUNT(*) AS llmCalls,
-             COALESCE(SUM(l.input_tokens), 0) AS inputTokens,
-             COALESCE(SUM(l.output_tokens), 0) AS outputTokens,
-             COALESCE(SUM(l.cache_read_tokens), 0) AS cacheReadTokens,
-             COALESCE(SUM(l.cache_write_tokens), 0) AS cacheWriteTokens,
-             COALESCE(SUM(l.reasoning_tokens), 0) AS reasoningTokens,
-             COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-             COALESCE(SUM(l.cost_total), 0) AS costTotal
-           FROM llm_calls l
-           JOIN sessions s ON s.id = l.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${llmAndPrefix}`,
-        )
-        .bind(...llmWhere.params)
-        .first<{
-          llmCalls: number;
-          inputTokens: number;
-          outputTokens: number;
-          cacheReadTokens: number;
-          cacheWriteTokens: number;
-          reasoningTokens: number;
-          totalTokens: number;
-          costTotal: number;
-        }>(),
-      db
-        .prepare(
-          `SELECT
-             COALESCE(SUM(sl.active_ms), 0) AS activeMs,
-             COALESCE(SUM(sl.ui_wait_ms), 0) AS uiWaitMs
-           FROM agent_run_daily_slices sl
-           JOIN sessions s ON s.id = sl.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${sliceWhere.sql}`,
-        )
-        .bind(...sliceWhere.params)
-        .first<{ activeMs: number; uiWaitMs: number }>(),
-      db
-        .prepare(
-          `SELECT
-             COUNT(*) AS toolCalls,
-             COALESCE(SUM(CASE
-               WHEN NOT EXISTS (
-                 SELECT 1 FROM tool_calls c
-                 WHERE c.session_id = t.session_id
-                   AND c.parent_tool_call_id = t.tool_call_id
-               ) THEN 1 ELSE 0
-             END), 0) AS toolLeafCalls,
-             COALESCE(SUM(t.is_error), 0) AS toolErrors
-           FROM tool_calls t
-           JOIN sessions s ON s.id = t.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${toolWhere.sql}`,
-        )
-        .bind(...toolWhere.params)
-        .first<{ toolCalls: number; toolLeafCalls: number; toolErrors: number }>(),
-      db
-        .prepare(
-          `SELECT MAX(ts) AS lastEventMs FROM (
-             SELECT MAX(updated_at_ms) AS ts FROM sessions
-             UNION ALL
-             SELECT MAX(created_at_ms) AS ts FROM llm_calls
-             UNION ALL
-             SELECT MAX(created_at_ms) AS ts FROM prompts
-           )`,
-        )
-        .first<{ lastEventMs: number | null }>(),
-      db
-        .prepare(
-          `SELECT pr.local_date AS localDate, COUNT(*) AS prompts
-           FROM prompts pr
-           JOIN sessions s ON s.id = pr.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${promptWhere.sql}
-           GROUP BY pr.local_date
-           ORDER BY pr.local_date ASC`,
-        )
-        .bind(...promptWhere.params)
-        .all<{ localDate: string; prompts: number }>(),
-      db
-        .prepare(
-          `SELECT
-             l.local_date AS localDate,
-             COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-             COALESCE(SUM(l.cost_total), 0) AS costTotal
-           FROM llm_calls l
-           JOIN sessions s ON s.id = l.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${llmAndPrefix}
-           GROUP BY l.local_date
-           ORDER BY l.local_date ASC`,
-        )
-        .bind(...llmWhere.params)
-        .all<{ localDate: string; totalTokens: number; costTotal: number }>(),
-      db
-        .prepare(
-          `SELECT sl.local_date AS localDate, COALESCE(SUM(sl.active_ms), 0) AS activeMs
-           FROM agent_run_daily_slices sl
-           JOIN sessions s ON s.id = sl.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${sliceWhere.sql}
-           GROUP BY sl.local_date
-           ORDER BY sl.local_date ASC`,
-        )
-        .bind(...sliceWhere.params)
-        .all<{ localDate: string; activeMs: number }>(),
-      db
-        .prepare(
-          `SELECT t.local_date AS localDate, COUNT(*) AS toolCalls
-           FROM tool_calls t
-           JOIN sessions s ON s.id = t.session_id
-           JOIN projects p ON p.id = s.project_id
-           ${toolWhere.sql}
-           GROUP BY t.local_date
-           ORDER BY t.local_date ASC`,
-        )
-        .bind(...toolWhere.params)
-        .all<{ localDate: string; toolCalls: number }>(),
-      db
-        .prepare("SELECT DISTINCT name FROM projects ORDER BY name ASC")
-        .all<{ name: string }>(),
-      db
-        .prepare("SELECT DISTINCT agent FROM sessions ORDER BY agent ASC")
-        .all<{ agent: string }>(),
-    ]);
+interface DailyAggRow {
+  localDate: string;
+  prompts: number;
+  llmCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costTotal: number;
+  activeMs: number;
+  uiWaitMs: number;
+  toolCalls: number;
+  toolLeafCalls: number;
+  toolErrors: number;
+}
 
+interface ModelAggRow {
+  provider: string;
+  modelId: string;
+  thinkingLevel: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costTotal: number;
+}
+
+interface ToolAggRow {
+  toolName: string;
+  totalCalls: number;
+  leafCalls: number;
+  nestedCalls: number;
+  errors: number;
+  blocked: number;
+  durationMsSum: number;
+  durationCount: number;
+}
+
+function buildSummaryFromDaily(
+  filter: StatsFilter,
+  dailyRows: DailyAggRow[],
+  sessionsWithPrompts: number,
+  lastEventMsRaw: number | null,
+  availableProjects: string[],
+  availableAgents: string[],
+) {
   const dayMap = new Map<
     string,
     { localDate: string; prompts: number; totalTokens: number; costTotal: number; activeMs: number; toolCalls: number }
@@ -248,129 +168,184 @@ export async function getSummary(db: D1Database, filter: StatsFilter) {
     }
   }
 
-  for (const r of dailyPrompts.results) ensureDay(r.localDate).prompts = r.prompts;
-  for (const r of dailyLlm.results) {
+  let prompts = 0;
+  let llmCalls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let reasoningTokens = 0;
+  let totalTokens = 0;
+  let costTotal = 0;
+  let activeMs = 0;
+  let uiWaitMs = 0;
+  let toolCalls = 0;
+  let toolLeafCalls = 0;
+  let toolErrors = 0;
+
+  for (const r of dailyRows) {
+    prompts += r.prompts;
+    llmCalls += r.llmCalls;
+    inputTokens += r.inputTokens;
+    outputTokens += r.outputTokens;
+    cacheReadTokens += r.cacheReadTokens;
+    cacheWriteTokens += r.cacheWriteTokens;
+    reasoningTokens += r.reasoningTokens;
+    totalTokens += r.totalTokens;
+    costTotal += r.costTotal;
+    activeMs += r.activeMs;
+    uiWaitMs += r.uiWaitMs;
+    toolCalls += r.toolCalls;
+    toolLeafCalls += r.toolLeafCalls;
+    toolErrors += r.toolErrors;
+
     const d = ensureDay(r.localDate);
-    d.totalTokens = r.totalTokens;
-    d.costTotal = r.costTotal;
+    d.prompts += r.prompts;
+    d.totalTokens += r.totalTokens;
+    d.costTotal += r.costTotal;
+    d.activeMs += r.activeMs;
+    d.toolCalls += r.toolCalls;
   }
-  for (const r of dailySlices.results) ensureDay(r.localDate).activeMs = r.activeMs;
-  for (const r of dailyTools.results) ensureDay(r.localDate).toolCalls = r.toolCalls;
 
   const timeseries = Array.from(dayMap.values()).sort((a, b) => a.localDate.localeCompare(b.localDate));
-
-  const inputTokens = llmStats?.inputTokens ?? 0;
-  const cacheReadTokens = llmStats?.cacheReadTokens ?? 0;
   const cacheDenom = inputTokens + cacheReadTokens;
-  const toolCalls = toolStats?.toolCalls ?? 0;
-  const toolErrors = toolStats?.toolErrors ?? 0;
 
   return {
     filter,
-    availableProjects: projectList.results.map((r) => r.name),
-    availableAgents: agentList.results.map((r) => r.agent),
+    availableProjects,
+    availableAgents,
     totals: {
-      prompts: promptStats?.prompts ?? 0,
-      sessions: promptStats?.sessions ?? 0,
-      llmCalls: llmStats?.llmCalls ?? 0,
+      prompts,
+      sessions: sessionsWithPrompts,
+      llmCalls,
       inputTokens,
-      outputTokens: llmStats?.outputTokens ?? 0,
+      outputTokens,
       cacheReadTokens,
-      cacheWriteTokens: llmStats?.cacheWriteTokens ?? 0,
-      reasoningTokens: llmStats?.reasoningTokens ?? 0,
-      totalTokens: llmStats?.totalTokens ?? 0,
+      cacheWriteTokens,
+      reasoningTokens,
+      totalTokens,
       cacheHitRate: cacheDenom > 0 ? cacheReadTokens / cacheDenom : 0,
-      costTotal: llmStats?.costTotal ?? 0,
-      activeMs: sliceStats?.activeMs ?? 0,
-      uiWaitMs: sliceStats?.uiWaitMs ?? 0,
+      costTotal,
+      activeMs,
+      uiWaitMs,
       toolCalls,
-      toolLeafCalls: toolStats?.toolLeafCalls ?? 0,
+      toolLeafCalls,
       toolErrors,
       toolErrorRate: toolCalls > 0 ? toolErrors / toolCalls : 0,
-      lastEventMs: lastSyncRow?.lastEventMs ?? null,
+      lastEventMs: lastEventMsRaw && lastEventMsRaw > 0 ? lastEventMsRaw : null,
     },
     timeseries,
   };
 }
 
-export async function getAgents(db: D1Database, filter: StatsFilter) {
-  const promptWhere = buildWhere(filter, "pr.local_date");
-  const llmWhere = buildWhere(filter, "l.local_date");
-  const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
-  const sliceWhere = buildWhere(filter, "sl.local_date");
-  const toolWhere = buildWhere(filter, "t.local_date");
+const DAILY_STATS_SUM_COLS = `
+  COALESCE(SUM(d.prompts), 0) AS prompts,
+  COALESCE(SUM(d.llm_calls), 0) AS llmCalls,
+  COALESCE(SUM(d.input_tokens), 0) AS inputTokens,
+  COALESCE(SUM(d.output_tokens), 0) AS outputTokens,
+  COALESCE(SUM(d.cache_read_tokens), 0) AS cacheReadTokens,
+  COALESCE(SUM(d.cache_write_tokens), 0) AS cacheWriteTokens,
+  COALESCE(SUM(d.reasoning_tokens), 0) AS reasoningTokens,
+  COALESCE(SUM(d.total_tokens), 0) AS totalTokens,
+  COALESCE(SUM(d.cost_total), 0) AS costTotal,
+  COALESCE(SUM(d.active_ms), 0) AS activeMs,
+  COALESCE(SUM(d.ui_wait_ms), 0) AS uiWaitMs,
+  COALESCE(SUM(d.tool_calls), 0) AS toolCalls,
+  COALESCE(SUM(d.tool_leaf_calls), 0) AS toolLeafCalls,
+  COALESCE(SUM(d.tool_errors), 0) AS toolErrors`;
 
-  const baseClauses: string[] = [];
-  const baseParams: unknown[] = [];
-  if (filter.project) {
-    baseClauses.push("p.name = ?");
-    baseParams.push(filter.project);
-  }
-  if (filter.agent) {
-    baseClauses.push("s.agent = ?");
-    baseParams.push(filter.agent);
-  }
-  const baseWhere = baseClauses.length > 0 ? `WHERE ${baseClauses.join(" AND ")}` : "";
+async function queryPromptSessionCount(db: D1Database, filter: StatsFilter): Promise<number> {
+  const sdFilter = buildRollupFilter(filter, "sd");
+  const row = await db
+    .prepare(
+      `SELECT COUNT(DISTINCT sd.session_id) AS sessions
+       FROM session_days sd
+       ${sdFilter.joinSql}
+       ${andClause(sdFilter.whereSql, "sd.has_prompts = 1")}`,
+    )
+    .bind(...sdFilter.params)
+    .first<{ sessions: number }>();
+  return row?.sessions ?? 0;
+}
 
-  const [baseRows, promptRows, llmRows, sliceRows, toolRows] = await Promise.all([
+async function queryLastEventMs(db: D1Database): Promise<number | null> {
+  const row = await db
+    .prepare("SELECT value_int AS lastEventMs FROM sync_meta WHERE key = 'last_event_ms'")
+    .first<{ lastEventMs: number | null }>();
+  return row?.lastEventMs ?? null;
+}
+
+export async function getSummary(db: D1Database, filter: StatsFilter) {
+  const dFilter = buildRollupFilter(filter, "d");
+
+  const [dailyRes, sessionsWithPrompts, lastEventMs, projectList, agentList] = await Promise.all([
     db
       .prepare(
-        `SELECT s.agent AS agent, COUNT(DISTINCT s.id) AS sessions
+        `SELECT d.local_date AS localDate, ${DAILY_STATS_SUM_COLS}
+         FROM daily_stats d
+         ${dFilter.joinSql}
+         ${dFilter.whereSql}
+         GROUP BY d.local_date
+         ORDER BY d.local_date ASC`,
+      )
+      .bind(...dFilter.params)
+      .all<DailyAggRow>(),
+    queryPromptSessionCount(db, filter),
+    queryLastEventMs(db),
+    db.prepare("SELECT DISTINCT name FROM projects ORDER BY name ASC").all<{ name: string }>(),
+    db.prepare("SELECT DISTINCT agent FROM sessions ORDER BY agent ASC").all<{ agent: string }>(),
+  ]);
+
+  return buildSummaryFromDaily(
+    filter,
+    dailyRes.results,
+    sessionsWithPrompts,
+    lastEventMs,
+    projectList.results.map((r) => r.name),
+    agentList.results.map((r) => r.agent),
+  );
+}
+
+export async function getAgents(db: D1Database, filter: StatsFilter) {
+  const sFilter = buildRollupFilter(filter, "s", { includeDate: false });
+  const dFilter = buildRollupFilter(filter, "d");
+
+  const [baseRows, aggRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT s.agent AS agent, COUNT(*) AS sessions
          FROM sessions s
-         JOIN projects p ON p.id = s.project_id
-         ${baseWhere}
+         ${sFilter.joinSql}
+         ${sFilter.whereSql}
          GROUP BY s.agent`,
       )
-      .bind(...baseParams)
+      .bind(...sFilter.params)
       .all<{ agent: string; sessions: number }>(),
     db
       .prepare(
-        `SELECT s.agent AS agent, COUNT(*) AS prompts
-         FROM prompts pr
-         JOIN sessions s ON s.id = pr.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${promptWhere.sql}
-         GROUP BY s.agent`,
-      )
-      .bind(...promptWhere.params)
-      .all<{ agent: string; prompts: number }>(),
-    db
-      .prepare(
         `SELECT
-           s.agent AS agent,
-           COUNT(*) AS llmCalls,
-           COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-           COALESCE(SUM(l.cost_total), 0) AS costTotal
-         FROM llm_calls l
-         JOIN sessions s ON s.id = l.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${llmAndPrefix}
-         GROUP BY s.agent`,
+           d.agent AS agent,
+           COALESCE(SUM(d.prompts), 0) AS prompts,
+           COALESCE(SUM(d.llm_calls), 0) AS llmCalls,
+           COALESCE(SUM(d.total_tokens), 0) AS totalTokens,
+           COALESCE(SUM(d.cost_total), 0) AS costTotal,
+           COALESCE(SUM(d.active_ms), 0) AS activeMs,
+           COALESCE(SUM(d.tool_calls), 0) AS toolCalls
+         FROM daily_stats d
+         ${dFilter.joinSql}
+         ${dFilter.whereSql}
+         GROUP BY d.agent`,
       )
-      .bind(...llmWhere.params)
-      .all<{ agent: string; llmCalls: number; totalTokens: number; costTotal: number }>(),
-    db
-      .prepare(
-        `SELECT s.agent AS agent, COALESCE(SUM(sl.active_ms), 0) AS activeMs
-         FROM agent_run_daily_slices sl
-         JOIN sessions s ON s.id = sl.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${sliceWhere.sql}
-         GROUP BY s.agent`,
-      )
-      .bind(...sliceWhere.params)
-      .all<{ agent: string; activeMs: number }>(),
-    db
-      .prepare(
-        `SELECT s.agent AS agent, COUNT(*) AS toolCalls
-         FROM tool_calls t
-         JOIN sessions s ON s.id = t.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${toolWhere.sql}
-         GROUP BY s.agent`,
-      )
-      .bind(...toolWhere.params)
-      .all<{ agent: string; toolCalls: number }>(),
+      .bind(...dFilter.params)
+      .all<{
+        agent: string;
+        prompts: number;
+        llmCalls: number;
+        totalTokens: number;
+        costTotal: number;
+        activeMs: number;
+        toolCalls: number;
+      }>(),
   ]);
 
   const map = new Map<
@@ -399,25 +374,16 @@ export async function getAgents(db: D1Database, filter: StatsFilter) {
       toolCalls: 0,
     });
   }
-  for (const r of promptRows.results) {
-    const item = map.get(r.agent);
-    if (item) item.prompts = r.prompts;
-  }
-  for (const r of llmRows.results) {
+  for (const r of aggRows.results) {
     const item = map.get(r.agent);
     if (item) {
+      item.prompts = r.prompts;
       item.llmCalls = r.llmCalls;
       item.totalTokens = r.totalTokens;
       item.costTotal = r.costTotal;
+      item.activeMs = r.activeMs;
+      item.toolCalls = r.toolCalls;
     }
-  }
-  for (const r of sliceRows.results) {
-    const item = map.get(r.agent);
-    if (item) item.activeMs = r.activeMs;
-  }
-  for (const r of toolRows.results) {
-    const item = map.get(r.agent);
-    if (item) item.toolCalls = r.toolCalls;
   }
 
   return Array.from(map.values()).sort(
@@ -426,11 +392,6 @@ export async function getAgents(db: D1Database, filter: StatsFilter) {
 }
 
 export async function getProjects(db: D1Database, filter: StatsFilter) {
-  const promptWhere = buildWhere(filter, "pr.local_date");
-  const llmWhere = buildWhere(filter, "l.local_date");
-  const llmAndPrefix = llmWhere.sql ? `${llmWhere.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
-  const sliceWhere = buildWhere(filter, "sl.local_date");
-
   const projClauses: string[] = [];
   const projParams: unknown[] = [];
   if (filter.project) {
@@ -441,10 +402,11 @@ export async function getProjects(db: D1Database, filter: StatsFilter) {
     projClauses.push("s.agent = ?");
     projParams.push(filter.agent);
   }
-  const projClause = projClauses.length > 0 ? `WHERE ${projClauses.join(" AND ")}` : "";
+  const projWhere = projClauses.length > 0 ? `WHERE ${projClauses.join(" AND ")}` : "";
   const joinType = filter.agent ? "INNER JOIN" : "LEFT JOIN";
+  const dFilter = buildRollupFilter(filter, "d", { forceJoinProjects: true });
 
-  const [baseRows, promptRows, llmRows, sliceRows] = await Promise.all([
+  const [baseRows, aggRows] = await Promise.all([
     db
       .prepare(
         `SELECT
@@ -453,47 +415,26 @@ export async function getProjects(db: D1Database, filter: StatsFilter) {
            COUNT(DISTINCT s.id) AS sessions
          FROM projects p
          ${joinType} sessions s ON s.project_id = p.id
-         ${projClause}
+         ${projWhere}
          GROUP BY p.name`,
       )
       .bind(...projParams)
       .all<{ name: string; machineCount: number; sessions: number }>(),
     db
       .prepare(
-        `SELECT p.name AS name, COUNT(*) AS prompts
-         FROM prompts pr
-         JOIN sessions s ON s.id = pr.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${promptWhere.sql}
-         GROUP BY p.name`,
-      )
-      .bind(...promptWhere.params)
-      .all<{ name: string; prompts: number }>(),
-    db
-      .prepare(
         `SELECT
            p.name AS name,
-           COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-           COALESCE(SUM(l.cost_total), 0) AS costTotal
-         FROM llm_calls l
-         JOIN sessions s ON s.id = l.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${llmAndPrefix}
+           COALESCE(SUM(d.prompts), 0) AS prompts,
+           COALESCE(SUM(d.total_tokens), 0) AS totalTokens,
+           COALESCE(SUM(d.cost_total), 0) AS costTotal,
+           COALESCE(SUM(d.active_ms), 0) AS activeMs
+         FROM daily_stats d
+         ${dFilter.joinSql}
+         ${dFilter.whereSql}
          GROUP BY p.name`,
       )
-      .bind(...llmWhere.params)
-      .all<{ name: string; totalTokens: number; costTotal: number }>(),
-    db
-      .prepare(
-        `SELECT p.name AS name, COALESCE(SUM(sl.active_ms), 0) AS activeMs
-         FROM agent_run_daily_slices sl
-         JOIN sessions s ON s.id = sl.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${sliceWhere.sql}
-         GROUP BY p.name`,
-      )
-      .bind(...sliceWhere.params)
-      .all<{ name: string; activeMs: number }>(),
+      .bind(...dFilter.params)
+      .all<{ name: string; prompts: number; totalTokens: number; costTotal: number; activeMs: number }>(),
   ]);
 
   const map = new Map<
@@ -511,20 +452,14 @@ export async function getProjects(db: D1Database, filter: StatsFilter) {
       activeMs: 0,
     });
   }
-  for (const r of promptRows.results) {
-    const item = map.get(r.name);
-    if (item) item.prompts = r.prompts;
-  }
-  for (const r of llmRows.results) {
+  for (const r of aggRows.results) {
     const item = map.get(r.name);
     if (item) {
+      item.prompts = r.prompts;
       item.totalTokens = r.totalTokens;
       item.costTotal = r.costTotal;
+      item.activeMs = r.activeMs;
     }
-  }
-  for (const r of sliceRows.results) {
-    const item = map.get(r.name);
-    if (item) item.activeMs = r.activeMs;
   }
 
   return Array.from(map.values()).sort(
@@ -533,127 +468,130 @@ export async function getProjects(db: D1Database, filter: StatsFilter) {
 }
 
 export async function getModels(db: D1Database, filter: StatsFilter) {
-  const where = buildWhere(filter, "l.local_date");
-  const fullWhere = where.sql ? `${where.sql} AND l.deduped = 0` : "WHERE l.deduped = 0";
+  const mFilter = buildRollupFilter(filter, "m");
 
-  const [modelsRes, thinkingRes] = await Promise.all([
-    db
-      .prepare(
-        `SELECT
-           l.provider AS provider,
-           l.model_id AS modelId,
-           COUNT(*) AS calls,
-           COALESCE(SUM(l.input_tokens), 0) AS inputTokens,
-           COALESCE(SUM(l.output_tokens), 0) AS outputTokens,
-           COALESCE(SUM(l.cache_read_tokens), 0) AS cacheReadTokens,
-           COALESCE(SUM(l.cache_write_tokens), 0) AS cacheWriteTokens,
-           COALESCE(SUM(l.reasoning_tokens), 0) AS reasoningTokens,
-           COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-           COALESCE(SUM(l.cost_total), 0) AS costTotal
-         FROM llm_calls l
-         JOIN sessions s ON s.id = l.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${fullWhere}
-         GROUP BY l.provider, l.model_id
-         ORDER BY costTotal DESC, totalTokens DESC`,
-      )
-      .bind(...where.params)
-      .all<{
-        provider: string;
-        modelId: string;
-        calls: number;
-        inputTokens: number;
-        outputTokens: number;
-        cacheReadTokens: number;
-        cacheWriteTokens: number;
-        reasoningTokens: number;
-        totalTokens: number;
-        costTotal: number;
-      }>(),
-    db
-      .prepare(
-        `SELECT
-           l.provider AS provider,
-           l.model_id AS modelId,
-           COALESCE(l.thinking_level, 'default') AS thinkingLevel,
-           COUNT(*) AS calls,
-           COALESCE(SUM(l.total_tokens), 0) AS totalTokens,
-           COALESCE(SUM(l.cost_total), 0) AS costTotal
-         FROM llm_calls l
-         JOIN sessions s ON s.id = l.session_id
-         JOIN projects p ON p.id = s.project_id
-         ${fullWhere}
-         GROUP BY l.provider, l.model_id, COALESCE(l.thinking_level, 'default')
-         ORDER BY calls DESC`,
-      )
-      .bind(...where.params)
-      .all<{
-        provider: string;
-        modelId: string;
-        thinkingLevel: string;
-        calls: number;
-        totalTokens: number;
-        costTotal: number;
-      }>(),
-  ]);
+  const res = await db
+    .prepare(
+      `SELECT
+         m.provider AS provider,
+         m.model_id AS modelId,
+         m.thinking_level AS thinkingLevel,
+         COALESCE(SUM(m.calls), 0) AS calls,
+         COALESCE(SUM(m.input_tokens), 0) AS inputTokens,
+         COALESCE(SUM(m.output_tokens), 0) AS outputTokens,
+         COALESCE(SUM(m.cache_read_tokens), 0) AS cacheReadTokens,
+         COALESCE(SUM(m.cache_write_tokens), 0) AS cacheWriteTokens,
+         COALESCE(SUM(m.reasoning_tokens), 0) AS reasoningTokens,
+         COALESCE(SUM(m.total_tokens), 0) AS totalTokens,
+         COALESCE(SUM(m.cost_total), 0) AS costTotal
+       FROM daily_model_stats m
+       ${mFilter.joinSql}
+       ${mFilter.whereSql}
+       GROUP BY m.provider, m.model_id, m.thinking_level`,
+    )
+    .bind(...mFilter.params)
+    .all<ModelAggRow>();
 
-  const byKey = new Map<string, Array<{ thinkingLevel: string; calls: number; totalTokens: number; costTotal: number }>>();
-  for (const row of thinkingRes.results) {
-    const key = `${row.provider}\0${row.modelId}`;
-    const list = byKey.get(key) ?? [];
-    list.push({
-      thinkingLevel: row.thinkingLevel,
-      calls: row.calls,
-      totalTokens: row.totalTokens,
-      costTotal: row.costTotal,
+  const byModel = new Map<
+    string,
+    {
+      provider: string;
+      modelId: string;
+      calls: number;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      reasoningTokens: number;
+      totalTokens: number;
+      costTotal: number;
+      thinkingBreakdown: Array<{ thinkingLevel: string; calls: number; totalTokens: number; costTotal: number }>;
+    }
+  >();
+
+  for (const r of res.results) {
+    const key = `${r.provider}\0${r.modelId}`;
+    let entry = byModel.get(key);
+    if (!entry) {
+      entry = {
+        provider: r.provider,
+        modelId: r.modelId,
+        calls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costTotal: 0,
+        thinkingBreakdown: [],
+      };
+      byModel.set(key, entry);
+    }
+    entry.calls += r.calls;
+    entry.inputTokens += r.inputTokens;
+    entry.outputTokens += r.outputTokens;
+    entry.cacheReadTokens += r.cacheReadTokens;
+    entry.cacheWriteTokens += r.cacheWriteTokens;
+    entry.reasoningTokens += r.reasoningTokens;
+    entry.totalTokens += r.totalTokens;
+    entry.costTotal += r.costTotal;
+    entry.thinkingBreakdown.push({
+      thinkingLevel: r.thinkingLevel,
+      calls: r.calls,
+      totalTokens: r.totalTokens,
+      costTotal: r.costTotal,
     });
-    byKey.set(key, list);
   }
 
-  return modelsRes.results.map((m) => ({
-    ...m,
-    thinkingBreakdown: byKey.get(`${m.provider}\0${m.modelId}`) ?? [],
-  }));
+  const models = Array.from(byModel.values());
+  for (const m of models) {
+    m.thinkingBreakdown.sort((a, b) => b.calls - a.calls || a.thinkingLevel.localeCompare(b.thinkingLevel));
+  }
+  models.sort(
+    (a, b) =>
+      b.costTotal - a.costTotal ||
+      b.totalTokens - a.totalTokens ||
+      a.provider.localeCompare(b.provider) ||
+      a.modelId.localeCompare(b.modelId),
+  );
+  return models;
 }
 
 export async function getTools(db: D1Database, filter: StatsFilter) {
-  const where = buildWhere(filter, "t.local_date");
+  const tFilter = buildRollupFilter(filter, "t");
 
   const res = await db
     .prepare(
       `SELECT
          t.tool_name AS toolName,
-         COUNT(*) AS totalCalls,
-         COALESCE(SUM(CASE
-           WHEN NOT EXISTS (
-             SELECT 1 FROM tool_calls c
-             WHERE c.session_id = t.session_id
-               AND c.parent_tool_call_id = t.tool_call_id
-           ) THEN 1 ELSE 0
-         END), 0) AS leafCalls,
-         COALESCE(SUM(CASE WHEN t.parent_tool_call_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS nestedCalls,
-         COALESCE(SUM(t.is_error), 0) AS errors,
+         COALESCE(SUM(t.total_calls), 0) AS totalCalls,
+         COALESCE(SUM(t.leaf_calls), 0) AS leafCalls,
+         COALESCE(SUM(t.nested_calls), 0) AS nestedCalls,
+         COALESCE(SUM(t.errors), 0) AS errors,
          COALESCE(SUM(t.blocked), 0) AS blocked,
-         AVG(t.duration_ms) AS avgDurationMs
-       FROM tool_calls t
-       JOIN sessions s ON s.id = t.session_id
-       JOIN projects p ON p.id = s.project_id
-       ${where.sql}
+         COALESCE(SUM(t.duration_ms_sum), 0) AS durationMsSum,
+         COALESCE(SUM(t.duration_count), 0) AS durationCount
+       FROM daily_tool_stats t
+       ${tFilter.joinSql}
+       ${tFilter.whereSql}
        GROUP BY t.tool_name
        ORDER BY totalCalls DESC, toolName ASC`,
     )
-    .bind(...where.params)
-    .all<{
-      toolName: string;
-      totalCalls: number;
-      leafCalls: number;
-      nestedCalls: number;
-      errors: number;
-      blocked: number;
-      avgDurationMs: number | null;
-    }>();
+    .bind(...tFilter.params)
+    .all<ToolAggRow>();
 
-  const totals = res.results.reduce(
+  const rows = res.results.map((r) => ({
+    toolName: r.toolName,
+    totalCalls: r.totalCalls,
+    leafCalls: r.leafCalls,
+    nestedCalls: r.nestedCalls,
+    errors: r.errors,
+    blocked: r.blocked,
+    avgDurationMs: r.durationCount > 0 ? r.durationMsSum / r.durationCount : null,
+  }));
+
+  const totals = rows.reduce(
     (acc, r) => {
       acc.totalCalls += r.totalCalls;
       acc.leafCalls += r.leafCalls;
@@ -665,7 +603,7 @@ export async function getTools(db: D1Database, filter: StatsFilter) {
     { totalCalls: 0, leafCalls: 0, nestedCalls: 0, errors: 0, blocked: 0 },
   );
 
-  return { rows: res.results, totals };
+  return { rows, totals };
 }
 
 export async function getSessions(db: D1Database, filter: StatsFilter, limit = 30) {
@@ -683,18 +621,9 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
   }
   if (filter.startDate && filter.endDate) {
     clauses.push(
-      `(EXISTS (SELECT 1 FROM prompts pr WHERE pr.session_id = s.id AND pr.local_date >= ? AND pr.local_date <= ?)
-        OR EXISTS (SELECT 1 FROM llm_calls l WHERE l.session_id = s.id AND l.deduped = 0 AND l.local_date >= ? AND l.local_date <= ?)
-        OR EXISTS (SELECT 1 FROM agent_run_daily_slices sl WHERE sl.session_id = s.id AND sl.local_date >= ? AND sl.local_date <= ?))`,
+      "s.id IN (SELECT DISTINCT sd.session_id FROM session_days sd WHERE sd.local_date >= ? AND sd.local_date <= ?)",
     );
-    params.push(
-      filter.startDate,
-      filter.endDate,
-      filter.startDate,
-      filter.endDate,
-      filter.startDate,
-      filter.endDate,
-    );
+    params.push(filter.startDate, filter.endDate);
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
@@ -710,10 +639,10 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
          s.is_subagent AS isSubagent,
          s.started_at_ms AS startedAtMs,
          s.ended_at_ms AS endedAtMs,
-         (SELECT COUNT(*) FROM prompts pr WHERE pr.session_id = s.id) AS prompts,
-         (SELECT COALESCE(SUM(l.total_tokens), 0) FROM llm_calls l WHERE l.session_id = s.id AND l.deduped = 0) AS totalTokens,
-         (SELECT COALESCE(SUM(l.cost_total), 0) FROM llm_calls l WHERE l.session_id = s.id AND l.deduped = 0) AS costTotal,
-         (SELECT COALESCE(SUM(sl.active_ms), 0) FROM agent_run_daily_slices sl WHERE sl.session_id = s.id) AS activeMs
+         s.prompts_count AS prompts,
+         s.total_tokens AS totalTokens,
+         s.cost_total AS costTotal,
+         s.active_ms AS activeMs
        FROM sessions s
        JOIN projects p ON p.id = s.project_id
        ${whereSql}
@@ -738,4 +667,165 @@ export async function getSessions(db: D1Database, filter: StatsFilter, limit = 3
     }>();
 
   return res.results;
+}
+
+/**
+ * Consolidated dashboard loader that reads each rollup table at most once.
+ */
+export async function getDashboard(db: D1Database, filter: StatsFilter) {
+  const dFilter = buildRollupFilter(filter, "d");
+
+  const [projectsRes, sessCountsRes, dailyRes, sessionsWithPrompts, models, tools, lastEventMs] =
+    await Promise.all([
+      db.prepare("SELECT id, name, machine_id AS machineId FROM projects").all<{
+        id: string;
+        name: string;
+        machineId: string;
+      }>(),
+      db
+        .prepare("SELECT project_id AS projectId, agent, COUNT(*) AS sessions FROM sessions GROUP BY project_id, agent")
+        .all<{ projectId: string; agent: string; sessions: number }>(),
+      db
+        .prepare(
+          `SELECT d.local_date AS localDate, d.project_id AS projectId, d.agent AS agent, ${DAILY_STATS_SUM_COLS}
+           FROM daily_stats d
+           ${dFilter.joinSql}
+           ${dFilter.whereSql}
+           GROUP BY d.local_date, d.project_id, d.agent`,
+        )
+        .bind(...dFilter.params)
+        .all<DailyAggRow & { projectId: string; agent: string }>(),
+      queryPromptSessionCount(db, filter),
+      getModels(db, filter),
+      getTools(db, filter),
+      queryLastEventMs(db),
+    ]);
+
+  const projectById = new Map<string, { name: string; machineId: string }>();
+  const availableProjectSet = new Set<string>();
+  const projectMachines = new Map<string, Set<string>>();
+  const projectMap = new Map<
+    string,
+    { name: string; machineCount: number; sessions: number; prompts: number; totalTokens: number; costTotal: number; activeMs: number }
+  >();
+
+  const ensureProject = (name: string, machineId: string) => {
+    let machines = projectMachines.get(name);
+    if (!machines) {
+      machines = new Set<string>();
+      projectMachines.set(name, machines);
+    }
+    machines.add(machineId);
+    let entry = projectMap.get(name);
+    if (!entry) {
+      entry = {
+        name,
+        machineCount: 0,
+        sessions: 0,
+        prompts: 0,
+        totalTokens: 0,
+        costTotal: 0,
+        activeMs: 0,
+      };
+      projectMap.set(name, entry);
+    }
+    return entry;
+  };
+
+  for (const p of projectsRes.results) {
+    projectById.set(p.id, { name: p.name, machineId: p.machineId });
+    availableProjectSet.add(p.name);
+    if (!filter.agent && (!filter.project || p.name === filter.project)) {
+      ensureProject(p.name, p.machineId);
+    }
+  }
+
+  const availableAgentSet = new Set<string>();
+  const agentMap = new Map<
+    string,
+    {
+      agent: string;
+      sessions: number;
+      prompts: number;
+      llmCalls: number;
+      totalTokens: number;
+      costTotal: number;
+      activeMs: number;
+      toolCalls: number;
+    }
+  >();
+
+  for (const s of sessCountsRes.results) {
+    availableAgentSet.add(s.agent);
+    const proj = projectById.get(s.projectId);
+    if (filter.project && proj?.name !== filter.project) continue;
+    if (filter.agent && s.agent !== filter.agent) continue;
+
+    let agentEntry = agentMap.get(s.agent);
+    if (!agentEntry) {
+      agentEntry = {
+        agent: s.agent,
+        sessions: 0,
+        prompts: 0,
+        llmCalls: 0,
+        totalTokens: 0,
+        costTotal: 0,
+        activeMs: 0,
+        toolCalls: 0,
+      };
+      agentMap.set(s.agent, agentEntry);
+    }
+    agentEntry.sessions += s.sessions;
+
+    if (proj) {
+      ensureProject(proj.name, proj.machineId).sessions += s.sessions;
+    }
+  }
+
+  for (const [name, item] of projectMap.entries()) {
+    item.machineCount = projectMachines.get(name)?.size ?? 0;
+  }
+
+  for (const r of dailyRes.results) {
+    const agentEntry = agentMap.get(r.agent);
+    if (agentEntry) {
+      agentEntry.prompts += r.prompts;
+      agentEntry.llmCalls += r.llmCalls;
+      agentEntry.totalTokens += r.totalTokens;
+      agentEntry.costTotal += r.costTotal;
+      agentEntry.activeMs += r.activeMs;
+      agentEntry.toolCalls += r.toolCalls;
+    }
+
+    const projName = projectById.get(r.projectId)?.name;
+    if (projName) {
+      const projEntry = projectMap.get(projName);
+      if (projEntry) {
+        projEntry.prompts += r.prompts;
+        projEntry.totalTokens += r.totalTokens;
+        projEntry.costTotal += r.costTotal;
+        projEntry.activeMs += r.activeMs;
+      }
+    }
+  }
+
+  const availableProjects = Array.from(availableProjectSet).sort((a, b) => a.localeCompare(b));
+  const availableAgents = Array.from(availableAgentSet).sort((a, b) => a.localeCompare(b));
+
+  const summary = buildSummaryFromDaily(
+    filter,
+    dailyRes.results,
+    sessionsWithPrompts,
+    lastEventMs,
+    availableProjects,
+    availableAgents,
+  );
+  const agents = Array.from(agentMap.values()).sort(
+    (a, b) => b.costTotal - a.costTotal || b.activeMs - a.activeMs || a.agent.localeCompare(b.agent),
+  );
+  const projects = Array.from(projectMap.values()).sort(
+    (a, b) => b.costTotal - a.costTotal || b.activeMs - a.activeMs || a.name.localeCompare(b.name),
+  );
+
+  return { filter, summary, agents, projects, models, tools };
 }
