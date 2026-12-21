@@ -1,0 +1,812 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import type { TelemetryConfig } from "../../core/src/config.ts";
+import { TelemetryDb } from "../../core/src/db.ts";
+import { normalizeModelInfo } from "../../core/src/model.ts";
+import { PricingCatalog } from "../../core/src/pricing.ts";
+import { getAgentsBreakdown, getModelsBreakdown, getToolsBreakdown } from "../../core/src/queries.ts";
+import { handleAntigravityHook, importAntigravitySessions } from "../src/antigravity.ts";
+import { handleClaudeHook, importClaudeSessions, syncClaudeTranscript } from "../src/claude.ts";
+import { importOpenCodeSessions } from "../src/opencode.ts";
+
+function makeTempDir(prefix = "agent-telemetry-cli-test-"): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeConfig(dir: string): TelemetryConfig {
+  return {
+    enabled: true,
+    dbPath: join(dir, "telemetry.sqlite"),
+    configPath: join(dir, "config.json"),
+    machineId: "test-machine",
+    heartbeatIntervalMs: 20_000,
+    syncEnabled: false,
+    syncUrl: "",
+    syncToken: "",
+    syncBatchSize: 200,
+    syncTimeoutMs: 4_000,
+  };
+}
+
+function writeJsonl(path: string, rows: unknown[]): void {
+  writeFileSync(path, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+}
+
+describe("Multi-Agent Adapters", () => {
+  it("normalizes model IDs, providers, thinking levels, and sentinel models", () => {
+    assert.equal(normalizeModelInfo("<synthetic>"), null);
+    assert.deepEqual(normalizeModelInfo("gemini-4-neon-xhigh"), {
+      provider: "google",
+      modelId: "gemini-4-neon",
+      selectedModel: "gemini-4-neon-xhigh",
+      thinkingLevel: "xhigh",
+    });
+    assert.deepEqual(normalizeModelInfo("claude-opus-5-5-medium"), {
+      provider: "anthropic",
+      modelId: "claude-opus-5-5",
+      selectedModel: "claude-opus-5-5-medium",
+      thinkingLevel: "medium",
+    });
+    assert.deepEqual(normalizeModelInfo("claude-opus-5-5", "anthropic", "high"), {
+      provider: "anthropic",
+      modelId: "claude-opus-5-5",
+      selectedModel: "claude-opus-5-5",
+      thinkingLevel: "high",
+    });
+  });
+
+  it("handles Claude Code hooks, PermissionRequest pauses, streaming dedupe, cost-state deltas, and subagents", async () => {
+    const dir = makeTempDir();
+    try {
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const projDir = join(dir, "proj-cc");
+      const projectsRoot = join(dir, "claude-projects");
+      const projBucket = join(projectsRoot, "-tmp-proj-cc");
+      const subDir = join(projBucket, "sess-1", "subagents");
+      mkdirSync(projDir, { recursive: true });
+      mkdirSync(subDir, { recursive: true });
+
+      const t0 = new Date(2026, 11, 20, 10, 0, 0, 0).getTime();
+      const txPath = join(projBucket, "sess-1.jsonl");
+      const subTxPath = join(subDir, "agent-abc123.jsonl");
+
+      // Initial transcript with duplicate streaming requestId blocks, synthetic model, isMeta, tool_result, and cost-state.
+      writeJsonl(txPath, [
+        { type: "ai-title", sessionId: "sess-1", aiTitle: "Fix auth bug" },
+        { type: "api-request-route", sessionId: "sess-1", provider: "anthropic" },
+        {
+          type: "user",
+          sessionId: "sess-1",
+          uuid: "u-meta",
+          isMeta: true,
+          cwd: projDir,
+          timestamp: new Date(t0).toISOString(),
+          message: { role: "user", content: "system warmup" },
+        },
+        {
+          type: "user",
+          sessionId: "sess-1",
+          uuid: "u-real-1",
+          isMeta: false,
+          cwd: projDir,
+          gitBranch: "feat/auth",
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: { role: "user", content: "Fix the bug" },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          requestId: "req-1",
+          perTurnEffort: "high",
+          cwd: projDir,
+          timestamp: new Date(t0 + 2_000).toISOString(),
+          message: {
+            id: "msg-1",
+            model: "claude-opus-5-5",
+            stop_reason: null,
+            content: [{ type: "thinking", thinking: "..." }],
+            usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          requestId: "req-1",
+          perTurnEffort: "high",
+          cwd: projDir,
+          timestamp: new Date(t0 + 3_000).toISOString(),
+          message: {
+            id: "msg-1",
+            model: "claude-opus-5-5",
+            stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-1", name: "Bash" }],
+            usage: {
+              input_tokens: 100,
+              output_tokens: 200,
+              output_tokens_details: { thinking_tokens: 80 },
+              cache_read_input_tokens: 1000,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          requestId: "req-synth",
+          cwd: projDir,
+          timestamp: new Date(t0 + 3_500).toISOString(),
+          message: {
+            id: "msg-s",
+            model: "<synthetic>",
+            usage: { input_tokens: 999, output_tokens: 999 },
+          },
+        },
+        {
+          type: "user",
+          sessionId: "sess-1",
+          uuid: "u-tool-res",
+          cwd: projDir,
+          timestamp: new Date(t0 + 4_000).toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: false, content: "ok" }],
+          },
+        },
+        {
+          type: "cost-state",
+          sessionId: "sess-1",
+          modelUsage: {
+            "claude-opus-5-5": { costUSD: 0.4 },
+          },
+        },
+      ]);
+
+      writeJsonl(subTxPath, [
+        {
+          type: "user",
+          sessionId: "sess-1",
+          agentId: "abc123",
+          uuid: "su-1",
+          cwd: projDir,
+          timestamp: new Date(t0 + 5_000).toISOString(),
+          message: { role: "user", content: "Research auth" },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          agentId: "abc123",
+          requestId: "sub-req-1",
+          cwd: projDir,
+          timestamp: new Date(t0 + 6_000).toISOString(),
+          message: {
+            id: "smsg-1",
+            model: "claude-opus-5-5",
+            stop_reason: "end_turn",
+            usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        },
+      ]);
+
+      // Live hooks: active run from t0+1000 to t0+11000 (10s) with 4s PermissionRequest pause -> 6s active.
+      await handleClaudeHook("SessionStart", { session_id: "sess-1", cwd: projDir }, db, cfg, t0);
+      await handleClaudeHook("UserPromptSubmit", { session_id: "sess-1", cwd: projDir }, db, cfg, t0 + 1_000);
+      await handleClaudeHook("PermissionRequest", { session_id: "sess-1", cwd: projDir }, db, cfg, t0 + 3_000);
+      await handleClaudeHook(
+        "PreToolUse",
+        { session_id: "sess-1", cwd: projDir, tool_use_id: "tu-1", tool_name: "Bash" },
+        db,
+        cfg,
+        t0 + 7_000,
+      );
+      await handleClaudeHook(
+        "PostToolUseFailure",
+        { session_id: "sess-1", cwd: projDir, tool_use_id: "tu-1", tool_name: "Bash" },
+        db,
+        cfg,
+        t0 + 7_500,
+      );
+      const stopRes = await handleClaudeHook(
+        "Stop",
+        { session_id: "sess-1", cwd: projDir, transcript_path: txPath },
+        db,
+        cfg,
+        t0 + 11_000,
+      );
+      assert.equal(stopRes.shouldBackgroundSync, true);
+
+      // Re-run importer with force=false -> unchanged file skipped, no duplicates.
+      const reimport = await importClaudeSessions(db, cfg, { projectsDir: projectsRoot });
+      assert.equal(reimport.skippedUnchanged, 2);
+
+      // Append a second API request + updated cost-state ($0.40 -> $1.00, delta = $0.60) and sync again.
+      writeJsonl(txPath, [
+        { type: "ai-title", sessionId: "sess-1", aiTitle: "Fix auth bug" },
+        { type: "api-request-route", sessionId: "sess-1", provider: "anthropic" },
+        {
+          type: "user",
+          sessionId: "sess-1",
+          uuid: "u-real-1",
+          isMeta: false,
+          cwd: projDir,
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: { role: "user", content: "Fix the bug" },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          requestId: "req-1",
+          cwd: projDir,
+          timestamp: new Date(t0 + 3_000).toISOString(),
+          message: {
+            id: "msg-1",
+            model: "claude-opus-5-5",
+            stop_reason: "tool_use",
+            usage: { input_tokens: 100, output_tokens: 200, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 },
+          },
+        },
+        {
+          type: "assistant",
+          sessionId: "sess-1",
+          requestId: "req-2",
+          cwd: projDir,
+          timestamp: new Date(t0 + 15_000).toISOString(),
+          message: {
+            id: "msg-2",
+            model: "claude-opus-5-5",
+            stop_reason: "end_turn",
+            usage: { input_tokens: 200, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        },
+        {
+          type: "cost-state",
+          sessionId: "sess-1",
+          modelUsage: { "claude-opus-5-5": { costUSD: 1.0 } },
+        },
+      ]);
+
+      await syncClaudeTranscript(db, cfg, txPath, { sessionIdOverride: "sess-1", force: true });
+
+      const agents = getAgentsBreakdown(db);
+      assert.equal(agents.length, 1);
+      assert.equal(agents[0].agent, "claude-code");
+      assert.equal(agents[0].sessions, 2); // main + subagent
+      assert.equal(agents[0].prompts, 2); // u-real-1 + su-1 (u-meta and u-tool-res excluded)
+      assert.equal(agents[0].activeMs, 6_000 + 1_000); // 6s live (4s pause excluded) + 1s subagent
+      assert.ok(Math.abs(agents[0].costTotal - 1.0) < 1e-6);
+
+      const models = getModelsBreakdown(db);
+      assert.equal(models.length, 1);
+      assert.equal(models[0].provider, "anthropic");
+      assert.equal(models[0].modelId, "claude-opus-5-5");
+      assert.equal(models[0].calls, 3); // req-1 (deduped) + req-2 + sub-req-1 (synthetic excluded)
+      // Output tokens: 200 + 100 + 20 = 320 (thinking never double-counted)
+      assert.equal(models[0].outputTokens, 320);
+
+      // Live hook tool row must win over transcript fallback (duration=500ms, is_error=1).
+      const tools = getToolsBreakdown(db);
+      assert.equal(tools.rows.length, 1);
+      assert.equal(tools.rows[0].toolName, "Bash");
+      assert.equal(tools.rows[0].errors, 1);
+      assert.equal(tools.rows[0].avgDurationMs, 500);
+
+      const req2 = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get("cc:llm:cc:sess-1:req-2") as {
+        cost_total: number;
+      };
+      assert.ok(Math.abs(req2.cost_total - 0.6) < 1e-6);
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Antigravity strict protojson stdout, model normalization, summaries DB, and no tool double-counting", async () => {
+    const dir = makeTempDir();
+    try {
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const projDir = join(dir, "ag-proj");
+      const agRoot = join(dir, "antigravity");
+      const logsDir1 = join(agRoot, "brain", "conv-live", ".system_generated", "logs");
+      const logsDir2 = join(agRoot, "brain", "conv-hist", ".system_generated", "logs");
+      mkdirSync(projDir, { recursive: true });
+      mkdirSync(logsDir1, { recursive: true });
+      mkdirSync(logsDir2, { recursive: true });
+
+      const summariesPath = join(agRoot, "conversation_summaries.db");
+      const sumDb = new DatabaseSync(summariesPath);
+      sumDb.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT "",
+          workspace_uris TEXT NOT NULL DEFAULT "[]",
+          parent_conversation_id TEXT NOT NULL DEFAULT ""
+        );
+        CREATE TABLE conversation_parents (
+          conversation_id TEXT PRIMARY KEY,
+          parent_id TEXT NOT NULL
+        );
+      `);
+      sumDb
+        .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)")
+        .run("conv-live", "Live chat", JSON.stringify([`file://${projDir}`]), "");
+      sumDb
+        .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)")
+        .run("conv-hist", "Historical child", JSON.stringify([`file://${projDir}`]), "");
+      sumDb.prepare("INSERT INTO conversation_parents VALUES (?, ?)").run("conv-hist", "conv-live");
+      sumDb.close();
+
+      const t0 = new Date(2026, 11, 20, 12, 0, 0, 0).getTime();
+      const liveTx = join(logsDir1, "transcript.jsonl");
+      const histTx = join(logsDir2, "transcript.jsonl");
+
+      writeJsonl(liveTx, [
+        { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Hello", created_at: new Date(t0).toISOString() },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 1000,
+          output_tokens: 200,
+          cache_read_tokens: 500,
+          tool_calls: [{ name: "run_command", args: {} }],
+          created_at: new Date(t0 + 2_000).toISOString(),
+        },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          status: "RUNNING",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 10,
+          output_tokens: 10,
+          cache_read_tokens: 0,
+          created_at: new Date(t0 + 3_000).toISOString(),
+        },
+      ]);
+
+      writeJsonl(histTx, [
+        { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Backfill", created_at: new Date(t0 + 10_000).toISOString() },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          model: "claude-opus-5-5-medium",
+          input_tokens: 400,
+          output_tokens: 100,
+          cache_read_tokens: 0,
+          tool_calls: [{ name: "read_file", args: {} }],
+          created_at: new Date(t0 + 12_000).toISOString(),
+        },
+      ]);
+
+      const s1 = await handleAntigravityHook(
+        "SessionStart",
+        { conversationId: "conv-live", workspacePaths: [`file://${projDir}`] },
+        db,
+        cfg,
+        { nowMs: t0, summariesDbPath: summariesPath },
+      );
+      assert.deepEqual(s1.stdout, {});
+
+      const p1 = await handleAntigravityHook(
+        "PreInvocation",
+        { conversationId: "conv-live", invocationNum: 0, cwd: projDir },
+        db,
+        cfg,
+        { nowMs: t0 + 1_000, summariesDbPath: summariesPath },
+      );
+      assert.deepEqual(p1.stdout, {});
+
+      const preTool = await handleAntigravityHook(
+        "PreToolUse",
+        { conversationId: "conv-live", cwd: projDir, toolCall: { id: "tc-1", name: "run_command" } },
+        db,
+        cfg,
+        { nowMs: t0 + 2_000, summariesDbPath: summariesPath },
+      );
+      assert.deepEqual(preTool.stdout, { decision: "allow" });
+
+      const postTool = await handleAntigravityHook(
+        "PostToolUse",
+        { conversationId: "conv-live", cwd: projDir, toolCall: { id: "tc-1", name: "run_command" }, error: "exit status 1" },
+        db,
+        cfg,
+        { nowMs: t0 + 2_400, summariesDbPath: summariesPath },
+      );
+      assert.deepEqual(postTool.stdout, {});
+
+      const stop = await handleAntigravityHook(
+        "Stop",
+        {
+          conversationId: "conv-live",
+          cwd: projDir,
+          transcriptPath: liveTx,
+          terminationReason: "NO_TOOL_CALL",
+        },
+        db,
+        cfg,
+        { nowMs: t0 + 5_000, summariesDbPath: summariesPath },
+      );
+      assert.deepEqual(stop.stdout, { decision: "allow" });
+      assert.equal(stop.shouldBackgroundSync, true);
+
+      // Force backfill on conv-live + conv-hist: conv-live must NOT double-count transcript tool_calls.
+      await importAntigravitySessions(db, cfg, { antigravityDir: agRoot, force: true });
+
+      const tools = getToolsBreakdown(db);
+      assert.equal(tools.totals.totalCalls, 2); // 1 live hook run_command + 1 historical read_file
+      const runCmd = tools.rows.find((r) => r.toolName === "run_command");
+      assert.ok(runCmd);
+      assert.equal(runCmd.errors, 1);
+      assert.equal(runCmd.avgDurationMs, 400);
+
+      const models = getModelsBreakdown(db);
+      const neon = models.find((m) => m.modelId === "gemini-4-neon");
+      assert.ok(neon);
+      assert.equal(neon.provider, "google");
+      assert.equal(neon.thinkingLevels, "xhigh");
+      assert.equal(neon.calls, 1); // RUNNING step excluded
+
+      const opus = models.find((m) => m.modelId === "claude-opus-5-5");
+      assert.ok(opus);
+      assert.equal(opus.provider, "anthropic");
+      assert.equal(opus.thinkingLevels, "medium");
+
+      // Both Antigravity calls must be priced from API rates with cost_from_provider = 0.
+      const agCostRows = db.db
+        .prepare("SELECT model_id, cost_total, cost_from_provider FROM llm_calls WHERE session_id IN ('ag:conv-live', 'ag:conv-hist')")
+        .all() as Array<{ model_id: string; cost_total: number; cost_from_provider: number }>;
+      assert.equal(agCostRows.length, 2);
+      for (const r of agCostRows) {
+        assert.equal(r.cost_from_provider, 0);
+        assert.ok(r.cost_total > 0, `expected positive cost for ${r.model_id}`);
+      }
+      // gemini-4-neon: 1000*3 + 200*15 + 500*0.15 = 6075 / 1e6 = 0.006075
+      const neonRow = agCostRows.find((r) => r.model_id === "gemini-4-neon")!;
+      assert.ok(Math.abs(neonRow.cost_total - 0.006075) < 1e-9);
+      // claude-opus-5-5: 400*4 + 100*20 = 3600 / 1e6 = 0.0036
+      const opusRow = agCostRows.find((r) => r.model_id === "claude-opus-5-5")!;
+      assert.ok(Math.abs(opusRow.cost_total - 0.0036) < 1e-9);
+
+      const histSess = db.db
+        .prepare("SELECT is_subagent, parent_session_id, session_name FROM sessions WHERE id = 'ag:conv-hist'")
+        .get() as { is_subagent: number; parent_session_id: string; session_name: string };
+      assert.equal(histSess.is_subagent, 1);
+      assert.equal(histSess.parent_session_id, "ag:conv-live");
+      assert.equal(histSess.session_name, "Historical child");
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("imports OpenCode SQLite DB read-only, adds reasoning into output_tokens, and advances cursor idempotently", async () => {
+    const dir = makeTempDir();
+    try {
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const projDir = join(dir, "oc-proj");
+      mkdirSync(projDir, { recursive: true });
+      const ocDbPath = join(dir, "opencode.db");
+
+      const oc = new DatabaseSync(ocDbPath);
+      oc.exec(`
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY,
+          parent_id TEXT,
+          directory TEXT NOT NULL,
+          title TEXT,
+          agent TEXT,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          time_idle INTEGER
+        );
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          time_created INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+          message_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          call_id TEXT,
+          time_created INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+
+      const t0 = new Date(2026, 11, 20, 15, 0, 0, 0).getTime();
+      oc.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "ses-1",
+        null,
+        projDir,
+        "Refactor parser",
+        "build",
+        t0,
+        t0 + 10_000,
+        t0 + 10_000,
+      );
+      oc.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "ses-2",
+        "ses-1",
+        projDir,
+        "Subagent task",
+        "general",
+        t0 + 2_000,
+        t0 + 8_000,
+        t0 + 8_000,
+      );
+
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-u1",
+        "ses-1",
+        "user",
+        1,
+        t0,
+        JSON.stringify({ text: "Refactor it", files: ["a.png"], time: { created: t0 } }),
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-a1",
+        "ses-1",
+        "assistant",
+        2,
+        t0 + 1_000,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          finish: "stop",
+          cost: 0.02,
+          tokens: { input: 300, output: 100, reasoning: 250, cache: { read: 1000, write: 50 } },
+          time: { created: t0 + 1_000, completed: t0 + 5_000 },
+        }),
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-c1",
+        "ses-1",
+        "compaction",
+        3,
+        t0 + 6_000,
+        JSON.stringify({
+          model: { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          cost: 0.01,
+          tokens: { input: 100, output: 40, reasoning: 60, cache: { read: 0, write: 0 } },
+          time: { created: t0 + 6_000, completed: t0 + 7_000 },
+        }),
+      );
+      oc.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m-idle",
+        "ses-1",
+        "idle",
+        4,
+        t0 + 10_000,
+        JSON.stringify({ outcome: "ok", time: { created: t0 + 10_000 } }),
+      );
+
+      oc.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "m-a1",
+        "ses-1",
+        0,
+        "tool",
+        "call-1",
+        t0 + 2_000,
+        JSON.stringify({
+          name: "bash",
+          state: { status: "completed" },
+          time: { created: t0 + 2_000, ran: t0 + 2_100, completed: t0 + 2_400 },
+        }),
+      );
+      oc.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "m-a1",
+        "ses-1",
+        1,
+        "tool",
+        "call-2",
+        t0 + 3_000,
+        JSON.stringify({
+          name: "read",
+          state: { status: "error" },
+          time: { created: t0 + 3_000, ran: t0 + 3_050, completed: t0 + 3_250 },
+        }),
+      );
+      oc.close();
+
+      const r1 = await importOpenCodeSessions(db, cfg, { openCodeDbPath: ocDbPath });
+      assert.deepEqual(r1.errors, []);
+      assert.equal(r1.sessionsImported, 1);
+      assert.equal(r1.subagentsImported, 1);
+      assert.equal(r1.promptsInserted, 1);
+      assert.equal(r1.llmCallsInserted, 2);
+      assert.equal(r1.toolCallsInserted, 2);
+
+      // Re-run must be idempotent.
+      const r2 = await importOpenCodeSessions(db, cfg, { openCodeDbPath: ocDbPath });
+      assert.equal(r2.promptsInserted, 0);
+      assert.equal(r2.llmCallsInserted, 0);
+      assert.equal(r2.toolCallsInserted, 0);
+
+      const models = getModelsBreakdown(db);
+      assert.equal(models.length, 1);
+      assert.equal(models[0].provider, "opencode-go");
+      assert.equal(models[0].modelId, "deepseek-v4.1-flash");
+      // Output includes reasoning: (100+250) + (40+60) = 450; reasoning = 310.
+      assert.equal(models[0].outputTokens, 450);
+      assert.equal(models[0].reasoningTokens, 310);
+      // Total: (300+350+1000+50) + (100+100+0+0) = 1900.
+      assert.equal(models[0].totalTokens, 1900);
+      assert.ok(Math.abs(models[0].costTotal - 0.03) < 1e-6);
+
+      const tools = getToolsBreakdown(db);
+      assert.equal(tools.totals.totalCalls, 2);
+      assert.equal(tools.totals.errors, 1);
+
+      const subRow = db.db
+        .prepare("SELECT is_subagent, parent_session_id FROM sessions WHERE id = 'oc:ses-2'")
+        .get() as { is_subagent: number; parent_session_id: string };
+      assert.equal(subRow.is_subagent, 1);
+      assert.equal(subRow.parent_session_id, "oc:ses-1");
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads PricingCatalog with priority, dot/hyphen matching, tiers, overrides, and reprices only non-subagent $0 rows", () => {
+    const dir = makeTempDir();
+    try {
+      const storePath = join(dir, "models-store.json");
+      writeFileSync(
+        storePath,
+        JSON.stringify({
+          "opencode-go": {
+            models: [
+              { id: "gemini-4-neon", cost: { input: 99, output: 99, cacheRead: 99, cacheWrite: 0 } },
+            ],
+          },
+          openrouter: {
+            models: [
+              { id: "google/gemini-4-neon", cost: { input: 9, output: 9, cacheRead: 9, cacheWrite: 0 } },
+              { id: "google/gemini-4-neon:batch", cost: { input: 0.1, output: 0.1, cacheRead: 0.1, cacheWrite: 0 } },
+              { id: "~anthropic/claude-opus-latest", cost: { input: 99, output: 99, cacheRead: 99, cacheWrite: 99 } },
+              { id: "anthropic/claude-opus-5.5", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } },
+              { id: "google/free-model", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+            ],
+          },
+          google: {
+            models: [
+              {
+                id: "gemini-4-neon",
+                cost: {
+                  input: 3,
+                  output: 15,
+                  cacheRead: 0.15,
+                  cacheWrite: 0,
+                  tiers: [{ inputTokensAbove: 200_000, input: 6, output: 30, cacheRead: 0.3, cacheWrite: 0 }],
+                },
+              },
+            ],
+          },
+        }),
+        "utf8",
+      );
+
+      const catalog = new PricingCatalog({
+        modelsStorePath: storePath,
+        overrides: {
+          "custom-model": { input: 10, output: 20, cacheRead: 1, cacheWrite: 2 },
+        },
+        includeBuiltins: false,
+      });
+
+      // google wins over openrouter & opencode-go is skipped.
+      const base = catalog.estimate("google", "gemini-4-neon", {
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 50_000,
+        cacheWriteTokens: 0,
+      })!;
+      assert.ok(Math.abs(base.costTotal - (0.3 + 0.15 + 0.0075)) < 1e-9);
+
+      // Above 200k promptTokens (input + cacheRead), tier applies.
+      const tiered = catalog.estimate("google", "gemini-4-neon", {
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheReadTokens: 150_000,
+        cacheWriteTokens: 0,
+      })!;
+      assert.ok(Math.abs(tiered.costTotal - (0.6 + 0.3 + 0.045)) < 1e-9);
+
+      // Hyphenated ID matches openrouter's dotted ID.
+      const opus = catalog.estimate("anthropic", "claude-opus-5-5", {
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      })!;
+      assert.ok(Math.abs(opus.costTotal - 4) < 1e-9);
+
+      // Zero-rate & ~ aliases are skipped.
+      assert.equal(catalog.estimate("google", "free-model", { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
+      assert.equal(catalog.estimate("anthropic", "~anthropic/claude-opus-latest", { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
+
+      // Overrides win.
+      const ov = catalog.estimate("other", "custom-model", { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })!;
+      assert.ok(Math.abs(ov.costTotal - 10) < 1e-9);
+
+      // Test repriceZeroCostLlmCalls leaves claude-code subagents at $0 while pricing AG & main CC $0 rows.
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const now = Date.now();
+      db.upsertProject({ id: "p1", machine_id: "m1", name: "p", root_path: dir, repo_remote: null, created_at_ms: now, updated_at_ms: now });
+      db.upsertSession({ id: "ag:s1", machine_id: "m1", project_id: "p1", agent: "antigravity", mode: "antigravity", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
+      db.upsertSession({ id: "cc:main", machine_id: "m1", project_id: "p1", agent: "claude-code", mode: "cli", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
+      db.upsertSession({ id: "cc:main:sub:a1", machine_id: "m1", project_id: "p1", agent: "claude-code", mode: "subagent", git_branch: null, session_name: null, is_subagent: 1, parent_session_id: "cc:main", is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
+      db.upsertSession({ id: "oc:s1", machine_id: "m1", project_id: "p1", agent: "opencode", mode: "build", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
+
+      const insertCall = (id: string, sessionId: string, provider: string, modelId: string) => {
+        db.insertLlmCall({
+          id,
+          machine_id: "m1",
+          session_id: sessionId,
+          local_date: "2026-12-21",
+          source: "assistant",
+          provider,
+          model_id: modelId,
+          selected_model: modelId,
+          thinking_level: null,
+          stop_reason: null,
+          input_tokens: 100_000,
+          output_tokens: 10_000,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 110_000,
+          cost_input: 0,
+          cost_output: 0,
+          cost_cache_read: 0,
+          cost_cache_write: 0,
+          cost_total: 0,
+          cost_from_provider: 0,
+          duration_ms: null,
+          deduped: 0,
+          created_at_ms: now,
+        });
+      };
+
+      insertCall("c-ag", "ag:s1", "google", "gemini-4-neon");
+      insertCall("c-cc-main", "cc:main", "anthropic", "claude-opus-5-5");
+      insertCall("c-cc-sub", "cc:main:sub:a1", "anthropic", "claude-opus-5-5");
+      insertCall("c-oc", "oc:s1", "google", "gemini-4-neon");
+
+      const dry = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t), { dryRun: true });
+      assert.equal(dry.updated, 2);
+      const afterDry = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = 'c-ag'").get() as { cost_total: number };
+      assert.equal(afterDry.cost_total, 0);
+
+      const applied = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t));
+      assert.equal(applied.updated, 2);
+      assert.equal(applied.updatedRows.length, 2);
+
+      const costOf = (id: string) => (db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get(id) as { cost_total: number }).cost_total;
+      assert.ok(costOf("c-ag") > 0);
+      assert.ok(costOf("c-cc-main") > 0);
+      assert.equal(costOf("c-cc-sub"), 0);
+      assert.equal(costOf("c-oc"), 0);
+
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
