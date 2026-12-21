@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { EstimatedCost, TokenCountsForPricing } from "./pricing.ts";
+import type { EstimateOptions, EstimatedCost, TokenCountsForPricing } from "./pricing.ts";
 import { LOCAL_ONLY_SCHEMA_SQL, SHARED_SCHEMA_SQL } from "./schema.ts";
 import { splitRunAcrossMidnights, type DailyRunSlice } from "./time.ts";
 
@@ -688,10 +688,15 @@ export class TelemetryDb {
   }
 
   repriceZeroCostLlmCalls(
-    estimateFn: (provider: string, modelId: string, tokens: TokenCountsForPricing) => EstimatedCost | null,
+    estimateFn: (
+      provider: string,
+      modelId: string,
+      tokens: TokenCountsForPricing,
+      opts?: EstimateOptions,
+    ) => EstimatedCost | null,
     opts: { dryRun?: boolean; agents?: string[] } = {},
   ): { scanned: number; updated: number; totalAddedUsd: number; updatedRows: LlmCallRow[] } {
-    const agents = opts.agents && opts.agents.length > 0 ? opts.agents : ["antigravity", "claude-code"];
+    const agents = opts.agents && opts.agents.length > 0 ? opts.agents : ["antigravity", "claude-code", "opencode"];
     const placeholders = agents.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
@@ -730,12 +735,17 @@ export class TelemetryDb {
           );
 
       for (const row of rows) {
-        const est = estimateFn(row.provider, row.model_id, {
-          inputTokens: row.input_tokens,
-          outputTokens: row.output_tokens,
-          cacheReadTokens: row.cache_read_tokens,
-          cacheWriteTokens: row.cache_write_tokens,
-        });
+        const est = estimateFn(
+          row.provider,
+          row.model_id,
+          {
+            inputTokens: row.input_tokens,
+            outputTokens: row.output_tokens,
+            cacheReadTokens: row.cache_read_tokens,
+            cacheWriteTokens: row.cache_write_tokens,
+          },
+          { createdAtMs: row.created_at_ms },
+        );
         if (!est || est.costTotal <= 0) continue;
 
         if (stmt) {

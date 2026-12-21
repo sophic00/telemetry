@@ -672,7 +672,7 @@ describe("Multi-Agent Adapters", () => {
     }
   });
 
-  it("loads PricingCatalog with priority, dot/hyphen matching, tiers, overrides, and reprices only non-subagent $0 rows", () => {
+  it("loads PricingCatalog with priority, dot/hyphen matching, tiers, overrides, and reprices $0 antigravity/claude/opencode rows", () => {
     const dir = makeTempDir();
     try {
       const storePath = join(dir, "models-store.json");
@@ -682,6 +682,8 @@ describe("Multi-Agent Adapters", () => {
           "opencode-go": {
             models: [
               { id: "gemini-4-neon", cost: { input: 99, output: 99, cacheRead: 99, cacheWrite: 0 } },
+              { id: "deepseek-v4.1-flash", cost: { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 } },
+              { id: "glm-5.3", cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 } },
             ],
           },
           openrouter: {
@@ -719,7 +721,7 @@ describe("Multi-Agent Adapters", () => {
         includeBuiltins: false,
       });
 
-      // google wins over openrouter & opencode-go is skipped.
+      // google wins over openrouter & opencode-go stays provider-scoped (never leaks to bare/other providers).
       const base = catalog.estimate("google", "gemini-4-neon", {
         inputTokens: 100_000,
         outputTokens: 10_000,
@@ -727,6 +729,61 @@ describe("Multi-Agent Adapters", () => {
         cacheWriteTokens: 0,
       })!;
       assert.ok(Math.abs(base.costTotal - (0.3 + 0.15 + 0.0075)) < 1e-9);
+      assert.equal(
+        catalog.estimate("other", "deepseek-v4.1-flash", {
+          inputTokens: 100_000,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        }),
+        null,
+      );
+
+      // opencode-go DeepSeek peak vs off-peak vs weekend vs non-DeepSeek.
+      const peakMonMorning = Date.UTC(2026, 11, 21, 2, 30, 0); // Mon 02:30 UTC (peak 01-04)
+      const peakThu = Date.UTC(2026, 11, 17, 9, 59, 57); // Thu 09:59 UTC (peak 06-10)
+      const offPeakThu = Date.UTC(2026, 11, 17, 10, 0, 9); // Thu 10:00 UTC (off-peak)
+      const weekendSun = Date.UTC(2026, 11, 20, 8, 0, 0); // Sun 08:00 UTC (weekend -> off-peak)
+
+      const dsPeak1 = catalog.estimate(
+        "opencode-go",
+        "deepseek-v4.1-flash",
+        { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { createdAtMs: peakMonMorning },
+      )!;
+      assert.ok(Math.abs(dsPeak1.costTotal - 0.3) < 1e-9);
+
+      const dsPeak2 = catalog.estimate(
+        "opencode-go",
+        "deepseek-v4.1-flash",
+        { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { createdAtMs: peakThu },
+      )!;
+      assert.ok(Math.abs(dsPeak2.costTotal - 0.3) < 1e-9);
+
+      const dsOffPeak = catalog.estimate(
+        "opencode-go",
+        "deepseek-v4.1-flash",
+        { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { createdAtMs: offPeakThu },
+      )!;
+      assert.ok(Math.abs(dsOffPeak.costTotal - 0.15) < 1e-9);
+
+      const dsWeekend = catalog.estimate(
+        "opencode-go",
+        "deepseek-v4.1-flash",
+        { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { createdAtMs: weekendSun },
+      )!;
+      assert.ok(Math.abs(dsWeekend.costTotal - 0.15) < 1e-9);
+
+      const glmDuringPeak = catalog.estimate(
+        "opencode-go",
+        "glm-5.3",
+        { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        { createdAtMs: peakThu },
+      )!;
+      assert.ok(Math.abs(glmDuringPeak.costTotal - 1.4) < 1e-9);
 
       // Above 200k promptTokens (input + cacheRead), tier applies.
       const tiered = catalog.estimate("google", "gemini-4-neon", {
@@ -746,30 +803,31 @@ describe("Multi-Agent Adapters", () => {
       })!;
       assert.ok(Math.abs(opus.costTotal - 4) < 1e-9);
 
-      // Zero-rate & ~ aliases are skipped.
+      // Zero-rate, -free suffix, & ~ aliases are skipped.
       assert.equal(catalog.estimate("google", "free-model", { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
+      assert.equal(catalog.estimate("opencode", "deepseek-v4.1-flash-free", { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
       assert.equal(catalog.estimate("anthropic", "~anthropic/claude-opus-latest", { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), null);
 
       // Overrides win.
       const ov = catalog.estimate("other", "custom-model", { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })!;
       assert.ok(Math.abs(ov.costTotal - 10) < 1e-9);
 
-      // Test repriceZeroCostLlmCalls leaves claude-code subagents at $0 while pricing AG & main CC $0 rows.
+      // Test repriceZeroCostLlmCalls leaves claude-code subagents & free models at $0 while pricing AG, main CC, and opencode $0 rows.
       const cfg = makeConfig(dir);
       const db = new TelemetryDb(cfg.dbPath);
-      const now = Date.now();
+      const now = peakThu;
       db.upsertProject({ id: "p1", machine_id: "m1", name: "p", root_path: dir, repo_remote: null, created_at_ms: now, updated_at_ms: now });
       db.upsertSession({ id: "ag:s1", machine_id: "m1", project_id: "p1", agent: "antigravity", mode: "antigravity", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
       db.upsertSession({ id: "cc:main", machine_id: "m1", project_id: "p1", agent: "claude-code", mode: "cli", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
       db.upsertSession({ id: "cc:main:sub:a1", machine_id: "m1", project_id: "p1", agent: "claude-code", mode: "subagent", git_branch: null, session_name: null, is_subagent: 1, parent_session_id: "cc:main", is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
       db.upsertSession({ id: "oc:s1", machine_id: "m1", project_id: "p1", agent: "opencode", mode: "build", git_branch: null, session_name: null, is_subagent: 0, parent_session_id: null, is_ephemeral: 0, started_at_ms: now, ended_at_ms: now, updated_at_ms: now });
 
-      const insertCall = (id: string, sessionId: string, provider: string, modelId: string) => {
+      const insertCall = (id: string, sessionId: string, provider: string, modelId: string, createdAtMs = now) => {
         db.insertLlmCall({
           id,
           machine_id: "m1",
           session_id: sessionId,
-          local_date: "2026-12-21",
+          local_date: "2026-12-17",
           source: "assistant",
           provider,
           model_id: modelId,
@@ -790,36 +848,39 @@ describe("Multi-Agent Adapters", () => {
           cost_from_provider: 0,
           duration_ms: null,
           deduped: 0,
-          created_at_ms: now,
+          created_at_ms: createdAtMs,
         });
       };
 
       insertCall("c-ag", "ag:s1", "google", "gemini-4-neon");
       insertCall("c-cc-main", "cc:main", "anthropic", "claude-opus-5-5");
       insertCall("c-cc-sub", "cc:main:sub:a1", "anthropic", "claude-opus-5-5");
-      insertCall("c-oc", "oc:s1", "google", "gemini-4-neon");
+      insertCall("c-oc-go", "oc:s1", "opencode-go", "deepseek-v4.1-flash", peakThu);
+      insertCall("c-oc-free", "oc:s1", "opencode", "deepseek-v4.1-flash-free", peakThu);
 
       // Clear dirty tracking before reprice to prove only repriced day/sessions are marked dirty.
       db.db.exec("DELETE FROM sync_dirty");
 
-      const dry = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t), { dryRun: true });
-      assert.equal(dry.updated, 2);
+      const dry = db.repriceZeroCostLlmCalls((p, m, t, o) => catalog.estimate(p, m, t, o), { dryRun: true });
+      assert.equal(dry.updated, 3);
       const afterDry = db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = 'c-ag'").get() as { cost_total: number };
       assert.equal(afterDry.cost_total, 0);
       assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 0, days: 0 });
 
-      const applied = db.repriceZeroCostLlmCalls((p, m, t) => catalog.estimate(p, m, t));
-      assert.equal(applied.updated, 2);
-      assert.equal(applied.updatedRows.length, 2);
-      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 2, days: 1 });
+      const applied = db.repriceZeroCostLlmCalls((p, m, t, o) => catalog.estimate(p, m, t, o));
+      assert.equal(applied.updated, 3);
+      assert.equal(applied.updatedRows.length, 3);
+      assert.deepEqual(db.countPendingSyncRows(), { projects: 0, sessions: 3, days: 1 });
       const dirtySessions = (db.db.prepare("SELECT entity_key FROM sync_dirty WHERE kind = 'session' ORDER BY entity_key").all() as Array<{ entity_key: string }>).map((r) => r.entity_key);
-      assert.deepEqual(dirtySessions, ["ag:s1", "cc:main"]);
+      assert.deepEqual(dirtySessions, ["ag:s1", "cc:main", "oc:s1"]);
 
       const costOf = (id: string) => (db.db.prepare("SELECT cost_total FROM llm_calls WHERE id = ?").get(id) as { cost_total: number }).cost_total;
       assert.ok(costOf("c-ag") > 0);
       assert.ok(costOf("c-cc-main") > 0);
       assert.equal(costOf("c-cc-sub"), 0);
-      assert.equal(costOf("c-oc"), 0);
+      // Peak Thu 2x: 100k * 0.30/1M + 10k * 1.20/1M = 0.03 + 0.012 = 0.042
+      assert.ok(Math.abs(costOf("c-oc-go") - 0.042) < 1e-9, `expected 0.042, got ${costOf("c-oc-go")}`);
+      assert.equal(costOf("c-oc-free"), 0);
 
       db.close();
     } finally {

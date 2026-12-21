@@ -96,7 +96,7 @@ async function runReprice(args: string[]): Promise<void> {
   const db = new TelemetryDb(cfg.dbPath);
   try {
     const res = db.repriceZeroCostLlmCalls(
-      (provider, modelId, tokens) => pricing.estimate(provider, modelId, tokens),
+      (provider, modelId, tokens, opts) => pricing.estimate(provider, modelId, tokens, opts),
       { dryRun },
     );
 
@@ -386,7 +386,7 @@ async function main(): Promise<void> {
       "  hook claude <Event>                               Handle Claude Code lifecycle hook (stdin JSON)",
       "  hook antigravity <Event>                          Handle Antigravity lifecycle hook (stdin JSON)",
       "  import <claude|antigravity|opencode|all> [flags]  Import transcripts/DB (--dry-run --force --sync --background)",
-      "  reprice [--dry-run] [--sync]                      Backfill API-rate costs on $0 antigravity/claude rows",
+      "  reprice [--dry-run] [--sync]                      Backfill API-rate costs on $0 antigravity/claude/opencode rows",
       "  sync [--max-batches N] [--resync-sessions] [--resync-all] [--background] Sync dirty rollups to Cloudflare D1",
       "  stats [today|week|month|agents|projects|models|tools|status]",
       "  install [--claude|--antigravity|--opencode|--all] Wire local hooks/plugins idempotently",
