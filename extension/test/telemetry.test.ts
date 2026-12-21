@@ -902,4 +902,109 @@ describe("Pi Telemetry Extension", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("applies DeepSeek 2x weekday UTC peak multiplier for live opencode-go calls without provider cost", async () => {
+    const dir = makeTempDir();
+    try {
+      const peakTs = Date.UTC(2026, 11, 17, 9, 30, 0); // Thu 09:30 UTC (peak 2x)
+      const offPeakTs = Date.UTC(2026, 11, 17, 10, 30, 0); // Thu 10:30 UTC (off-peak 1x)
+      let now = peakTs;
+
+      const harness = new MockPiHarness();
+      const collector = new TelemetryCollector({
+        loadConfigFn: () => makeConfig(dir),
+        nowFn: () => now,
+      });
+      collector.attach(harness.api);
+
+      const ctx = harness.makeContext({ cwd: dir, sessionId: "pi-peak-test" });
+      await harness.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+      // Peak hour without totalFromProvider -> doubled (0.001 -> 0.002).
+      await harness.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: {
+              input: 1000,
+              output: 100,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 1100,
+              cost: { input: 0.0004, output: 0.0006, cacheRead: 0, cacheWrite: 0, total: 0.001, totalFromProvider: false },
+            },
+            timestamp: peakTs,
+          },
+        },
+        ctx,
+      );
+
+      // Peak hour WITH totalFromProvider: true -> left unchanged (0.001).
+      await harness.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: {
+              input: 1000,
+              output: 100,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 1100,
+              cost: { input: 0.0004, output: 0.0006, cacheRead: 0, cacheWrite: 0, total: 0.001, totalFromProvider: true },
+            },
+            timestamp: peakTs + 1000,
+          },
+        },
+        ctx,
+      );
+
+      // Off-peak hour without totalFromProvider -> left at 1x (0.001).
+      now = offPeakTs;
+      await harness.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: {
+              input: 1000,
+              output: 100,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 1100,
+              cost: { input: 0.0004, output: 0.0006, cacheRead: 0, cacheWrite: 0, total: 0.001, totalFromProvider: false },
+            },
+            timestamp: offPeakTs,
+          },
+        },
+        ctx,
+      );
+
+      const rows = collector
+        .getDb()!
+        .db.prepare("SELECT created_at_ms, cost_total, cost_from_provider FROM llm_calls ORDER BY created_at_ms ASC")
+        .all() as Array<{ created_at_ms: number; cost_total: number; cost_from_provider: number }>;
+      assert.equal(rows.length, 3);
+      assert.ok(Math.abs(rows[0].cost_total - 0.002) < 1e-9, `expected peak 2x 0.002, got ${rows[0].cost_total}`);
+      assert.ok(Math.abs(rows[1].cost_total - 0.001) < 1e-9, `expected provider 0.001, got ${rows[1].cost_total}`);
+      assert.ok(Math.abs(rows[2].cost_total - 0.001) < 1e-9, `expected off-peak 0.001, got ${rows[2].cost_total}`);
+
+      await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

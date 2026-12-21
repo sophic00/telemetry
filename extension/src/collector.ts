@@ -11,6 +11,7 @@ import type {
   UsageEntry,
   UserMessage,
 } from "./pi-types.ts";
+import { getProviderPriceMultiplier } from "./pricing.ts";
 import { resolveProject } from "./project.ts";
 import { TelemetrySyncer, type FetchLike } from "./sync.ts";
 import { splitRunAcrossMidnights, toLocalDate, type PauseInterval } from "./time.ts";
@@ -94,6 +95,9 @@ function buildLlmCallRow(params: {
     cacheWrite: 0,
     total: 0,
   };
+  const mult = cost.totalFromProvider
+    ? 1
+    : getProviderPriceMultiplier(params.provider, params.modelId, params.createdAtMs);
   return {
     id: params.id,
     machine_id: params.machineId,
@@ -112,11 +116,11 @@ function buildLlmCallRow(params: {
     cache_write_tokens: Math.max(0, Math.round(params.usage.cacheWrite ?? 0)),
     reasoning_tokens: Math.max(0, Math.round(params.usage.reasoning ?? 0)),
     total_tokens: Math.max(0, Math.round(params.usage.totalTokens ?? 0)),
-    cost_input: Number(cost.input ?? 0) || 0,
-    cost_output: Number(cost.output ?? 0) || 0,
-    cost_cache_read: Number(cost.cacheRead ?? 0) || 0,
-    cost_cache_write: Number(cost.cacheWrite ?? 0) || 0,
-    cost_total: Number(cost.total ?? 0) || 0,
+    cost_input: (Number(cost.input ?? 0) || 0) * mult,
+    cost_output: (Number(cost.output ?? 0) || 0) * mult,
+    cost_cache_read: (Number(cost.cacheRead ?? 0) || 0) * mult,
+    cost_cache_write: (Number(cost.cacheWrite ?? 0) || 0) * mult,
+    cost_total: (Number(cost.total ?? 0) || 0) * mult,
     cost_from_provider: cost.totalFromProvider ? 1 : 0,
     duration_ms: params.durationMs,
     deduped: params.deduped,
