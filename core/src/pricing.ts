@@ -31,6 +31,7 @@ export interface TokenCountsForPricing {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens?: number;
 }
 
 export interface EstimateOptions {
@@ -49,7 +50,14 @@ const BUILTIN_RATES: Record<string, ModelPriceRate> = {
   "gemini-4-carbon": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
   "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
   "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
-  "claude-haiku-5-5": { input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1 },
+  "claude-haiku-5-5": {
+    input: 0.1,
+    output: 0.5,
+    cacheRead: 0.01,
+    cacheWrite: 0.125,
+    tiers: [{ inputTokensAbove: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }],
+  },
+  "claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
 };
 
 /**
@@ -306,7 +314,7 @@ export class PricingCatalog {
 
     let active: Pick<ModelPriceRate, "input" | "output" | "cacheRead" | "cacheWrite"> = rate;
     if (rate.tiers && rate.tiers.length > 0) {
-      const promptTokens = inp + cread;
+      const promptTokens = inp + cread + cwrite;
       for (const tier of rate.tiers) {
         if (promptTokens > tier.inputTokensAbove) {
           active = tier;
@@ -318,7 +326,12 @@ export class PricingCatalog {
     const costInput = (inp / 1_000_000) * active.input * multiplier;
     const costOutput = (outp / 1_000_000) * active.output * multiplier;
     const costCacheRead = (cread / 1_000_000) * active.cacheRead * multiplier;
-    const costCacheWrite = (cwrite / 1_000_000) * active.cacheWrite * multiplier;
+    const rawCw1h = Math.max(0, tokens.cacheWrite1hTokens ?? 0);
+    const cw1h = Math.min(cwrite, rawCw1h);
+    const cw5m = cwrite - cw1h;
+    const cw1hRate = active.input > 0 ? active.input * 2 : active.cacheWrite;
+    const costCacheWrite =
+      ((cw5m / 1_000_000) * active.cacheWrite + (cw1h / 1_000_000) * cw1hRate) * multiplier;
     const costTotal = costInput + costOutput + costCacheRead + costCacheWrite;
     if (costTotal <= 0) return null;
 
