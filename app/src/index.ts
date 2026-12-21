@@ -2,16 +2,82 @@ import { checkDashboardAccess, requireBearerToken } from "./auth.ts";
 import { handleIngest } from "./ingest.ts";
 import {
   getAgents,
+  getDashboard,
+  getDataVersion,
   getModels,
   getProjects,
   getSessions,
   getSummary,
   getTools,
   parseStatsFilter,
+  type StatsFilter,
 } from "./stats.ts";
 
+const D1_LIMIT_ERROR_RE = /free tier|exceeded.*limit|code:\s*7500/i;
+
+async function cachedStatsJson(
+  env: Env,
+  ctx: ExecutionContext,
+  pathname: string,
+  filter: StatsFilter,
+  extraKey: string,
+  compute: () => Promise<unknown>,
+): Promise<Response> {
+  const version = await getDataVersion(env.DB);
+  const cacheUrl =
+    `https://telemetry-cache.internal${pathname}` +
+    `?range=${encodeURIComponent(filter.range)}` +
+    `&start=${encodeURIComponent(filter.startDate ?? "")}` +
+    `&end=${encodeURIComponent(filter.endDate ?? "")}` +
+    `&project=${encodeURIComponent(filter.project ?? "")}` +
+    `&agent=${encodeURIComponent(filter.agent ?? "")}` +
+    `${extraKey}&v=${version}`;
+  const cacheReq = new Request(cacheUrl, { method: "GET" });
+
+  try {
+    const hit = await caches.default.match(cacheReq);
+    if (hit) {
+      const body = await hit.text();
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "private, max-age=15",
+          "X-Cache": "HIT",
+        },
+      });
+    }
+  } catch {
+    // Proceed without cache if Cache API is unavailable.
+  }
+
+  const data = await compute();
+  const json = JSON.stringify(data);
+
+  try {
+    const cacheRes = new Response(json, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+    ctx.waitUntil(caches.default.put(cacheReq, cacheRes).catch(() => {}));
+  } catch {
+  }
+
+  return new Response(json, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "private, max-age=15",
+      "X-Cache": "MISS",
+    },
+  });
+}
+
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
@@ -51,28 +117,43 @@ export default {
 
         const filter = parseStatsFilter(url);
 
+        if (pathname === "/api/stats/dashboard") {
+          return await cachedStatsJson(env, ctx, pathname, filter, "", () => getDashboard(env.DB, filter));
+        }
         if (pathname === "/api/stats/summary") {
-          return Response.json(await getSummary(env.DB, filter));
+          return await cachedStatsJson(env, ctx, pathname, filter, "", () => getSummary(env.DB, filter));
         }
         if (pathname === "/api/stats/agents") {
-          return Response.json({ filter, agents: await getAgents(env.DB, filter) });
+          return await cachedStatsJson(env, ctx, pathname, filter, "", async () => ({
+            filter,
+            agents: await getAgents(env.DB, filter),
+          }));
         }
         if (pathname === "/api/stats/projects") {
-          return Response.json({ filter, projects: await getProjects(env.DB, filter) });
+          return await cachedStatsJson(env, ctx, pathname, filter, "", async () => ({
+            filter,
+            projects: await getProjects(env.DB, filter),
+          }));
         }
         if (pathname === "/api/stats/models") {
-          return Response.json({ filter, models: await getModels(env.DB, filter) });
+          return await cachedStatsJson(env, ctx, pathname, filter, "", async () => ({
+            filter,
+            models: await getModels(env.DB, filter),
+          }));
         }
         if (pathname === "/api/stats/tools") {
-          const data = await getTools(env.DB, filter);
-          return Response.json({ filter, ...data });
+          return await cachedStatsJson(env, ctx, pathname, filter, "", async () => ({
+            filter,
+            ...(await getTools(env.DB, filter)),
+          }));
         }
         if (pathname === "/api/stats/sessions") {
-          const limit = Number(url.searchParams.get("limit") ?? "30");
-          return Response.json({
+          const rawLimit = Number(url.searchParams.get("limit") ?? "30");
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.round(rawLimit))) : 30;
+          return await cachedStatsJson(env, ctx, pathname, filter, `&limit=${limit}`, async () => ({
             filter,
-            sessions: await getSessions(env.DB, filter, Number.isFinite(limit) ? limit : 30),
-          });
+            sessions: await getSessions(env.DB, filter, limit),
+          }));
         }
         return Response.json({ ok: false, error: "Not found" }, { status: 404 });
       }
@@ -88,6 +169,12 @@ export default {
           error: msg,
         }),
       );
+      if (D1_LIMIT_ERROR_RE.test(msg)) {
+        return Response.json(
+          { ok: false, error: "D1 daily limit exceeded" },
+          { status: 429, headers: { "Retry-After": "1800" } },
+        );
+      }
       return Response.json({ ok: false, error: "Internal server error" }, { status: 500 });
     }
   },

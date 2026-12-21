@@ -11,6 +11,7 @@ const state = {
   models: [],
   tools: { rows: [], totals: { totalCalls: 0, leafCalls: 0, nestedCalls: 0, errors: 0, blocked: 0 } },
   sessions: [],
+  sessionsLoadedKey: null,
 };
 
 const AGENT_LABELS = {
@@ -432,6 +433,29 @@ function renderToolsAndSessions() {
     .join("");
 }
 
+async function loadSessions(qs) {
+  const errorBanner = document.getElementById("error-banner");
+  const authBanner = document.getElementById("auth-banner");
+  const note = document.getElementById("detail-summary-note");
+  note.textContent = "Loading recent sessions...";
+  try {
+    const sessionsRes = await apiGet(`/api/stats/sessions?${qs}&limit=30`);
+    if (qs !== queryString()) return;
+    authBanner.hidden = true;
+    state.sessions = sessionsRes.sessions || [];
+    state.sessionsLoadedKey = qs;
+    renderToolsAndSessions();
+  } catch (err) {
+    if (err && err.status === 401) {
+      authBanner.hidden = false;
+      document.getElementById("sync-status").textContent = "Authentication required";
+      return;
+    }
+    errorBanner.textContent = `Could not load recent sessions (${err instanceof Error ? err.message : String(err)}).`;
+    errorBanner.hidden = false;
+  }
+}
+
 async function loadAll() {
   const errorBanner = document.getElementById("error-banner");
   const authBanner = document.getElementById("auth-banner");
@@ -439,22 +463,17 @@ async function loadAll() {
 
   const qs = queryString();
   try {
-    const [summary, agentsRes, projectsRes, modelsRes, toolsRes, sessionsRes] = await Promise.all([
-      apiGet(`/api/stats/summary?${qs}`),
-      apiGet(`/api/stats/agents?${qs}`),
-      apiGet(`/api/stats/projects?${qs}`),
-      apiGet(`/api/stats/models?${qs}`),
-      apiGet(`/api/stats/tools?${qs}`),
-      apiGet(`/api/stats/sessions?${qs}&limit=30`),
-    ]);
+    const data = await apiGet(`/api/stats/dashboard?${qs}`);
+    if (qs !== queryString()) return;
 
     authBanner.hidden = true;
-    state.summary = summary;
-    state.agents = agentsRes.agents || [];
-    state.projects = projectsRes.projects || [];
-    state.models = modelsRes.models || [];
-    state.tools = toolsRes;
-    state.sessions = sessionsRes.sessions || [];
+    state.summary = data.summary || null;
+    state.agents = data.agents || [];
+    state.projects = data.projects || [];
+    state.models = data.models || [];
+    state.tools = data.tools || { rows: [], totals: { totalCalls: 0, leafCalls: 0, nestedCalls: 0, errors: 0, blocked: 0 } };
+    state.sessions = [];
+    state.sessionsLoadedKey = null;
 
     renderSummary();
     renderChart();
@@ -462,6 +481,10 @@ async function loadAll() {
     renderModels();
     renderProjects();
     renderToolsAndSessions();
+
+    if (state.tab === "sessions") {
+      await loadSessions(qs);
+    }
   } catch (err) {
     if (err && err.status === 401) {
       authBanner.hidden = false;
@@ -498,6 +521,10 @@ document.querySelectorAll("[data-tab]").forEach((btn) => {
       b.setAttribute("aria-selected", isActive ? "true" : "false");
     });
     renderToolsAndSessions();
+    const qs = queryString();
+    if (state.tab === "sessions" && state.sessionsLoadedKey !== qs) {
+      void loadSessions(qs);
+    }
   });
 });
 

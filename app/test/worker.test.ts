@@ -11,7 +11,7 @@ function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-describe("Telemetry Worker & D1", () => {
+describe("Telemetry Worker & D1 (Rollups v2)", () => {
   beforeAll(async () => {
     const migrations = Reflect.get(env, "TEST_MIGRATIONS") as Array<{ name: string; queries: string[] }>;
     await applyD1Migrations(env.DB, migrations);
@@ -24,29 +24,41 @@ describe("Telemetry Worker & D1", () => {
     expect(body).toEqual({ ok: true, service: "telemetry" });
   });
 
-  it("rejects unauthorized /api/ingest requests", async () => {
+  it("rejects unauthorized and non-v2 /api/ingest requests", async () => {
     const missing = await SELF.fetch("https://example.com/api/ingest", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ version: 2 }),
     });
     expect(missing.status).toBe(401);
 
     const wrong = await SELF.fetch("https://example.com/api/ingest", {
       method: "POST",
       headers: { Authorization: "Bearer wrong-token", "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ version: 2 }),
     });
     expect(wrong.status).toBe(401);
+
+    const legacy = await SELF.fetch("https://example.com/api/ingest", {
+      method: "POST",
+      headers: AUTH_HEADERS,
+      body: JSON.stringify({ projects: [] }),
+    });
+    expect(legacy.status).toBe(400);
+    const legacyBody = (await legacy.json()) as { ok: boolean; error: string };
+    expect(legacyBody.ok).toBe(false);
+    expect(legacyBody.error).toMatch(/version 2/i);
   });
 
-  it("ingests batches idempotently, respects updated_at_ms monotonicity, and aggregates stats cleanly", async () => {
+  it("ingests rollups idempotently, respects monotonicity and clear_days, caches by data_version, and aggregates across machines", async () => {
     const today = todayUtc();
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
     const now = Date.now();
 
-    const batch = {
+    const batch1 = {
+      version: 2,
       projects: [
         {
-          id: "proj-alpha",
+          id: "proj-alpha-m1",
           machine_id: "m1",
           name: "telemetry",
           root_path: "/home/u/work/telemetry",
@@ -54,12 +66,31 @@ describe("Telemetry Worker & D1", () => {
           created_at_ms: now - 10_000,
           updated_at_ms: now - 5_000,
         },
+        {
+          id: "proj-alpha-m2",
+          machine_id: "m2",
+          name: "telemetry",
+          root_path: "/Users/u/work/telemetry",
+          repo_remote: "https://github.com/u/telemetry",
+          created_at_ms: now - 10_000,
+          updated_at_ms: now - 4_000,
+        },
+        {
+          id: "proj-beta-m1",
+          machine_id: "m1",
+          name: "beta",
+          root_path: "/home/u/work/beta",
+          repo_remote: null,
+          created_at_ms: now - 10_000,
+          updated_at_ms: now - 3_000,
+        },
       ],
       sessions: [
         {
-          id: "sess-1",
+          id: "sess-pi-1",
           machine_id: "m1",
-          project_id: "proj-alpha",
+          project_id: "proj-alpha-m1",
+          agent: "pi",
           mode: "tui",
           git_branch: "main",
           session_name: "Initial build",
@@ -69,416 +100,427 @@ describe("Telemetry Worker & D1", () => {
           started_at_ms: now - 10_000,
           ended_at_ms: null,
           updated_at_ms: now - 5_000,
+          prompts_count: 1,
+          llm_calls_count: 2,
+          total_tokens: 720,
+          cost_total: 0.0064,
+          active_ms: 6_000,
+          first_local_date: today,
+          last_local_date: today,
+        },
+        {
+          id: "cc:s1",
+          machine_id: "m1",
+          project_id: "proj-beta-m1",
+          agent: "claude-code",
+          mode: "cli",
+          git_branch: "main",
+          session_name: "CC work",
+          is_subagent: 0,
+          parent_session_id: null,
+          is_ephemeral: 0,
+          started_at_ms: now - 8_000,
+          ended_at_ms: now - 1_000,
+          updated_at_ms: now - 1_000,
+          prompts_count: 2,
+          llm_calls_count: 1,
+          total_tokens: 1_500,
+          cost_total: 0.12,
+          active_ms: 4_000,
+          first_local_date: today,
+          last_local_date: today,
+        },
+        {
+          id: "ag:s1",
+          machine_id: "m2",
+          project_id: "proj-alpha-m2",
+          agent: "antigravity",
+          mode: "antigravity",
+          git_branch: "main",
+          session_name: "AG work",
+          is_subagent: 0,
+          parent_session_id: null,
+          is_ephemeral: 0,
+          started_at_ms: now - 7_000,
+          ended_at_ms: now - 1_000,
+          updated_at_ms: now - 1_000,
+          prompts_count: 1,
+          llm_calls_count: 1,
+          total_tokens: 1_100,
+          cost_total: 0.0045,
+          active_ms: 2_000,
+          first_local_date: today,
+          last_local_date: today,
+        },
+        {
+          id: "oc:s1",
+          machine_id: "m1",
+          project_id: "proj-alpha-m1",
+          agent: "opencode",
+          mode: "build",
+          git_branch: "main",
+          session_name: "OC work",
+          is_subagent: 0,
+          parent_session_id: null,
+          is_ephemeral: 0,
+          started_at_ms: now - 6_000,
+          ended_at_ms: now - 1_000,
+          updated_at_ms: now - 1_000,
+          prompts_count: 0,
+          llm_calls_count: 0,
+          total_tokens: 0,
+          cost_total: 0,
+          active_ms: 0,
+          first_local_date: null,
+          last_local_date: null,
         },
       ],
-      agent_runs: [
+      session_days: [
+        { local_date: today, machine_id: "m1", session_id: "sess-pi-1", project_id: "proj-alpha-m1", agent: "pi", has_prompts: 1 },
+        { local_date: today, machine_id: "m1", session_id: "cc:s1", project_id: "proj-beta-m1", agent: "claude-code", has_prompts: 1 },
+        { local_date: today, machine_id: "m2", session_id: "ag:s1", project_id: "proj-alpha-m2", agent: "antigravity", has_prompts: 1 },
+        { local_date: yesterday, machine_id: "m1", session_id: "sess-pi-1", project_id: "proj-alpha-m1", agent: "pi", has_prompts: 1 },
+      ],
+      daily_stats: [
         {
-          id: "run-1",
+          local_date: today,
           machine_id: "m1",
-          session_id: "sess-1",
-          pid: 1234,
-          status: "completed",
-          started_at_ms: now - 10_000,
-          ended_at_ms: now - 2_000,
-          last_heartbeat_ms: now - 2_000,
-          ui_wait_ms: 2_000,
+          project_id: "proj-alpha-m1",
+          agent: "pi",
+          prompts: 1,
+          llm_calls: 2,
+          input_tokens: 300,
+          output_tokens: 100,
+          cache_read_tokens: 300,
+          cache_write_tokens: 20,
+          reasoning_tokens: 35,
+          total_tokens: 720,
+          cost_total: 0.0064,
           active_ms: 6_000,
+          ui_wait_ms: 2_000,
+          tool_calls: 2,
+          tool_leaf_calls: 1,
+          tool_errors: 0,
+          last_event_ms: now - 4_000,
+          updated_at_ms: now - 4_000,
+        },
+        {
+          local_date: today,
+          machine_id: "m1",
+          project_id: "proj-beta-m1",
+          agent: "claude-code",
+          prompts: 2,
+          llm_calls: 1,
+          input_tokens: 1_000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 100,
+          total_tokens: 1_500,
+          cost_total: 0.12,
+          active_ms: 4_000,
+          ui_wait_ms: 0,
+          tool_calls: 1,
+          tool_leaf_calls: 1,
+          tool_errors: 1,
+          last_event_ms: now - 2_000,
           updated_at_ms: now - 2_000,
         },
-      ],
-      agent_run_daily_slices: [
         {
-          run_id: "run-1",
           local_date: today,
+          machine_id: "m2",
+          project_id: "proj-alpha-m2",
+          agent: "antigravity",
+          prompts: 1,
+          llm_calls: 1,
+          input_tokens: 1_000,
+          output_tokens: 100,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 1_100,
+          cost_total: 0.0045,
+          active_ms: 2_000,
+          ui_wait_ms: 0,
+          tool_calls: 2,
+          tool_leaf_calls: 2,
+          tool_errors: 0,
+          last_event_ms: now - 1_000,
+          updated_at_ms: now - 1_000,
+        },
+        {
+          local_date: yesterday,
           machine_id: "m1",
-          session_id: "sess-1",
-          active_ms: 6_000,
-          ui_wait_ms: 2_000,
-          updated_at_ms: now - 2_000,
+          project_id: "proj-alpha-m1",
+          agent: "pi",
+          prompts: 9,
+          llm_calls: 9,
+          input_tokens: 900,
+          output_tokens: 90,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 990,
+          cost_total: 0.99,
+          active_ms: 9_000,
+          ui_wait_ms: 0,
+          tool_calls: 9,
+          tool_leaf_calls: 9,
+          tool_errors: 0,
+          last_event_ms: now - 86_400_000,
+          updated_at_ms: now - 86_400_000,
         },
       ],
-      prompts: [
+      daily_model_stats: [
         {
-          id: "pr-1",
-          machine_id: "m1",
-          session_id: "sess-1",
           local_date: today,
-          source: "interactive",
-          delivery_mode: "normal",
-          char_count: 42,
-          image_count: 0,
-          created_at_ms: now - 9_000,
-        },
-      ],
-      llm_calls: [
-        {
-          id: "llm-1",
           machine_id: "m1",
-          session_id: "sess-1",
-          local_date: today,
-          source: "assistant",
+          project_id: "proj-alpha-m1",
+          agent: "pi",
           provider: "anthropic",
           model_id: "claude-sonnet-4-5",
-          selected_model: "quber-standard",
           thinking_level: "high",
-          stop_reason: "toolUse",
+          calls: 1,
           input_tokens: 100,
           output_tokens: 60,
           cache_read_tokens: 300,
           cache_write_tokens: 20,
           reasoning_tokens: 25,
           total_tokens: 480,
-          cost_input: 0.001,
-          cost_output: 0.002,
-          cost_cache_read: 0.0003,
-          cost_cache_write: 0.0001,
           cost_total: 0.0034,
-          cost_from_provider: 0,
-          duration_ms: 850,
-          deduped: 0,
-          created_at_ms: now - 8_000,
+          updated_at_ms: now - 4_000,
         },
         {
-          id: "llm-2-low",
-          machine_id: "m1",
-          session_id: "sess-1",
           local_date: today,
-          source: "assistant",
+          machine_id: "m1",
+          project_id: "proj-alpha-m1",
+          agent: "pi",
           provider: "anthropic",
           model_id: "claude-sonnet-4-5",
-          selected_model: "quber-standard",
           thinking_level: "low",
-          stop_reason: "stop",
+          calls: 1,
           input_tokens: 200,
           output_tokens: 40,
           cache_read_tokens: 0,
           cache_write_tokens: 0,
           reasoning_tokens: 10,
           total_tokens: 240,
-          cost_input: 0.002,
-          cost_output: 0.001,
-          cost_cache_read: 0,
-          cost_cache_write: 0,
           cost_total: 0.003,
-          cost_from_provider: 0,
-          duration_ms: 400,
-          deduped: 0,
-          created_at_ms: now - 4_000,
+          updated_at_ms: now - 4_000,
         },
         {
-          id: "llm-3-dup",
-          machine_id: "m1",
-          session_id: "sess-1",
           local_date: today,
-          source: "usage_entry:subagent",
+          machine_id: "m1",
+          project_id: "proj-beta-m1",
+          agent: "claude-code",
           provider: "anthropic",
-          model_id: "claude-sonnet-4-5",
-          thinking_level: null,
-          stop_reason: null,
-          input_tokens: 999,
-          output_tokens: 999,
+          model_id: "claude-opus-5-5",
+          thinking_level: "high",
+          calls: 1,
+          input_tokens: 1_000,
+          output_tokens: 500,
           cache_read_tokens: 0,
           cache_write_tokens: 0,
-          reasoning_tokens: 0,
-          total_tokens: 1998,
-          cost_total: 9.99,
-          deduped: 1,
-          created_at_ms: now - 3_000,
+          reasoning_tokens: 100,
+          total_tokens: 1_500,
+          cost_total: 0.12,
+          updated_at_ms: now - 2_000,
         },
       ],
-      tool_calls: [
+      daily_tool_stats: [
         {
-          id: "sess-1:tc-cm",
-          machine_id: "m1",
-          session_id: "sess-1",
           local_date: today,
-          tool_call_id: "tc-cm",
-          parent_tool_call_id: null,
-          tool_name: "codemode",
-          duration_ms: 80,
-          is_error: 0,
-          blocked: 0,
-          created_at_ms: now - 7_000,
-        },
-        {
-          id: "sess-1:tc-cm/1",
           machine_id: "m1",
-          session_id: "sess-1",
-          local_date: today,
-          tool_call_id: "tc-cm/1",
-          parent_tool_call_id: "tc-cm",
+          project_id: "proj-alpha-m1",
+          agent: "pi",
           tool_name: "read",
-          duration_ms: 15,
-          is_error: 0,
+          total_calls: 1,
+          leaf_calls: 1,
+          nested_calls: 1,
+          errors: 0,
           blocked: 0,
-          created_at_ms: now - 6_500,
+          duration_ms_sum: 20,
+          duration_count: 1,
+          updated_at_ms: now - 4_000,
+        },
+        {
+          local_date: today,
+          machine_id: "m2",
+          project_id: "proj-alpha-m2",
+          agent: "antigravity",
+          tool_name: "read",
+          total_calls: 2,
+          leaf_calls: 2,
+          nested_calls: 0,
+          errors: 0,
+          blocked: 0,
+          duration_ms_sum: 200,
+          duration_count: 2,
+          updated_at_ms: now - 1_000,
+        },
+        {
+          local_date: today,
+          machine_id: "m1",
+          project_id: "proj-beta-m1",
+          agent: "claude-code",
+          tool_name: "Bash",
+          total_calls: 1,
+          leaf_calls: 1,
+          nested_calls: 0,
+          errors: 1,
+          blocked: 0,
+          duration_ms_sum: 120,
+          duration_count: 1,
+          updated_at_ms: now - 2_000,
         },
       ],
-      telemetry_events: [],
     };
 
     const res1 = await SELF.fetch("https://example.com/api/ingest", {
       method: "POST",
       headers: AUTH_HEADERS,
-      body: JSON.stringify(batch),
+      body: JSON.stringify(batch1),
     });
     expect(res1.status).toBe(200);
+    expect(await res1.json()).toMatchObject({ ok: true, version: 2 });
 
-    // Duplicate replay must be idempotent, and stale session update must NOT overwrite newer ended_at_ms.
-    const newerSessionRes = await SELF.fetch("https://example.com/api/ingest", {
+    const verAfterFirst = (
+      await env.DB.prepare("SELECT value_int FROM sync_meta WHERE key = 'data_version'").first<{
+        value_int: number;
+      }>()
+    )!.value_int;
+
+    // Identical replay must leave data_version untouched (0 rows changed).
+    const replayRes = await SELF.fetch("https://example.com/api/ingest", {
+      method: "POST",
+      headers: AUTH_HEADERS,
+      body: JSON.stringify(batch1),
+    });
+    expect(replayRes.status).toBe(200);
+    const verAfterReplay = (
+      await env.DB.prepare("SELECT value_int FROM sync_meta WHERE key = 'data_version'").first<{
+        value_int: number;
+      }>()
+    )!.value_int;
+    expect(verAfterReplay).toBe(verAfterFirst);
+
+    // First dashboard request is MISS; second is HIT with identical data.
+    const dashRes1 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`);
+    expect(dashRes1.status).toBe(200);
+    expect(dashRes1.headers.get("X-Cache")).toBe("MISS");
+    const dash1 = (await dashRes1.json()) as any;
+
+    expect(dash1.summary.totals.prompts).toBe(4);
+    expect(dash1.summary.totals.sessions).toBe(3);
+    expect(dash1.summary.totals.totalTokens).toBe(3_320);
+    expect(dash1.summary.totals.activeMs).toBe(12_000);
+    expect(dash1.summary.totals.toolCalls).toBe(5);
+    expect(dash1.summary.totals.toolLeafCalls).toBe(4);
+    expect(dash1.summary.totals.toolErrors).toBe(1);
+    expect(dash1.summary.availableAgents.sort()).toEqual(["antigravity", "claude-code", "opencode", "pi"]);
+    expect(dash1.summary.availableProjects.sort()).toEqual(["beta", "telemetry"]);
+
+    const telemetryProj = dash1.projects.find((p: any) => p.name === "telemetry");
+    expect(telemetryProj.machineCount).toBe(2);
+    expect(telemetryProj.sessions).toBe(3);
+
+    // Weighted average duration for `read`: (20 + 200) / (1 + 2) = 73.333...
+    const readTool = dash1.tools.rows.find((r: any) => r.toolName === "read");
+    expect(readTool.totalCalls).toBe(3);
+    expect(readTool.avgDurationMs).toBeCloseTo(220 / 3, 6);
+
+    const sonnet = dash1.models.find((m: any) => m.modelId === "claude-sonnet-4-5");
+    expect(sonnet.calls).toBe(2);
+    expect(sonnet.thinkingBreakdown.length).toBe(2);
+
+    const dashRes2 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`);
+    expect(dashRes2.status).toBe(200);
+    expect(dashRes2.headers.get("X-Cache")).toBe("HIT");
+    expect(await dashRes2.json()).toEqual(dash1);
+
+    // Update session (monotonic ended_at_ms) + reject stale session replay + clear_days wipes yesterday.
+    const updateRes = await SELF.fetch("https://example.com/api/ingest", {
       method: "POST",
       headers: AUTH_HEADERS,
       body: JSON.stringify({
+        version: 2,
         sessions: [
           {
-            ...batch.sessions[0],
+            ...batch1.sessions[0],
             ended_at_ms: now,
             updated_at_ms: now,
           },
         ],
+        clear_days: [{ machine_id: "m1", local_date: yesterday }],
       }),
     });
-    expect(newerSessionRes.status).toBe(200);
+    expect(updateRes.status).toBe(200);
 
-    const staleReplayRes = await SELF.fetch("https://example.com/api/ingest", {
+    const verAfterUpdate = (
+      await env.DB.prepare("SELECT value_int FROM sync_meta WHERE key = 'data_version'").first<{
+        value_int: number;
+      }>()
+    )!.value_int;
+    expect(verAfterUpdate).toBe(verAfterFirst + 1);
+
+    // Stale replay must NOT overwrite session_name or ended_at_ms.
+    const staleRes = await SELF.fetch("https://example.com/api/ingest", {
       method: "POST",
       headers: AUTH_HEADERS,
       body: JSON.stringify({
-        ...batch,
+        version: 2,
         sessions: [
           {
-            ...batch.sessions[0],
+            ...batch1.sessions[0],
             session_name: "Stale Name",
+            ended_at_ms: null,
             updated_at_ms: now - 9_000,
           },
         ],
       }),
     });
-    expect(staleReplayRes.status).toBe(200);
+    expect(staleRes.status).toBe(200);
 
-    const summaryRes = await SELF.fetch("https://example.com/api/stats/summary?range=today");
-    expect(summaryRes.status).toBe(200);
-    const summary = (await summaryRes.json()) as any;
-    expect(summary.totals.prompts).toBe(1);
-    expect(summary.totals.totalTokens).toBe(720); // deduped=1 excluded
-    expect(summary.totals.outputTokens).toBe(100);
-    expect(summary.totals.reasoningTokens).toBe(35);
-    expect(summary.totals.activeMs).toBe(6_000);
-    expect(summary.totals.toolCalls).toBe(2);
-    expect(summary.totals.toolLeafCalls).toBe(1); // codemode wrapper excluded
+    // Cache must now MISS due to bumped data_version, and yesterday's cleared rows must be gone.
+    const allRes = await SELF.fetch(`https://example.com/api/stats/dashboard?range=all`);
+    expect(allRes.headers.get("X-Cache")).toBe("MISS");
+    const allBody = (await allRes.json()) as any;
+    expect(allBody.summary.totals.prompts).toBe(4);
 
-    const modelsRes = await SELF.fetch("https://example.com/api/stats/models?range=today");
-    const modelsBody = (await modelsRes.json()) as any;
-    expect(modelsBody.models.length).toBe(1);
-    expect(modelsBody.models[0].modelId).toBe("claude-sonnet-4-5");
-    expect(modelsBody.models[0].calls).toBe(2);
-    expect(modelsBody.models[0].thinkingBreakdown.length).toBe(2);
-
-    const sessionsRes = await SELF.fetch("https://example.com/api/stats/sessions?range=today");
-    const sessionsBody = (await sessionsRes.json()) as any;
-    expect(sessionsBody.sessions[0].sessionName).toBe("Initial build");
-    expect(sessionsBody.sessions[0].endedAtMs).toBe(now);
-    expect(sessionsBody.sessions[0].agent).toBe("pi");
-
-    // Ingest sessions from claude-code, antigravity, and opencode (and verify backward compat without `agent`).
-    const multiAgentRes = await SELF.fetch("https://example.com/api/ingest", {
-      method: "POST",
-      headers: AUTH_HEADERS,
-      body: JSON.stringify({
-        projects: [
-          {
-            id: "proj-beta",
-            machine_id: "m1",
-            name: "beta",
-            root_path: "/home/u/work/beta",
-            repo_remote: null,
-            created_at_ms: now - 10_000,
-            updated_at_ms: now - 1_000,
-          },
-        ],
-        sessions: [
-          {
-            id: "cc:s1",
-            machine_id: "m1",
-            project_id: "proj-beta",
-            agent: "claude-code",
-            mode: "cli",
-            git_branch: "main",
-            session_name: "CC work",
-            is_subagent: 0,
-            parent_session_id: null,
-            is_ephemeral: 0,
-            started_at_ms: now - 8_000,
-            ended_at_ms: now - 1_000,
-            updated_at_ms: now - 1_000,
-          },
-          {
-            id: "ag:s1",
-            machine_id: "m1",
-            project_id: "proj-alpha",
-            agent: "antigravity",
-            mode: "antigravity",
-            git_branch: "main",
-            session_name: "AG work",
-            is_subagent: 0,
-            parent_session_id: null,
-            is_ephemeral: 0,
-            started_at_ms: now - 7_000,
-            ended_at_ms: now - 1_000,
-            updated_at_ms: now - 1_000,
-          },
-          {
-            id: "oc:s1",
-            machine_id: "m1",
-            project_id: "proj-alpha",
-            agent: "opencode",
-            mode: "build",
-            git_branch: "main",
-            session_name: "OC work",
-            is_subagent: 0,
-            parent_session_id: null,
-            is_ephemeral: 0,
-            started_at_ms: now - 6_000,
-            ended_at_ms: now - 1_000,
-            updated_at_ms: now - 1_000,
-          },
-        ],
-        prompts: [
-          {
-            id: "cc:p1",
-            machine_id: "m1",
-            session_id: "cc:s1",
-            local_date: today,
-            source: "claude",
-            delivery_mode: "normal",
-            char_count: 20,
-            image_count: 0,
-            created_at_ms: now - 7_000,
-          },
-        ],
-        llm_calls: [
-          {
-            id: "cc:l1",
-            machine_id: "m1",
-            session_id: "cc:s1",
-            local_date: today,
-            source: "assistant",
-            provider: "anthropic",
-            model_id: "claude-opus-5-5",
-            thinking_level: "high",
-            stop_reason: "end_turn",
-            input_tokens: 1000,
-            output_tokens: 500,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 100,
-            total_tokens: 1500,
-            cost_total: 0.12,
-            cost_from_provider: 1,
-            deduped: 0,
-            created_at_ms: now - 6_000,
-          },
-        ],
-        tool_calls: [
-          {
-            id: "cc:s1:t1",
-            machine_id: "m1",
-            session_id: "cc:s1",
-            local_date: today,
-            tool_call_id: "t1",
-            parent_tool_call_id: null,
-            tool_name: "Bash",
-            duration_ms: 120,
-            is_error: 0,
-            blocked: 0,
-            created_at_ms: now - 5_500,
-          },
-        ],
-      }),
-    });
-    expect(multiAgentRes.status).toBe(200);
-
-    const agentsRes = await SELF.fetch("https://example.com/api/stats/agents?range=today");
-    expect(agentsRes.status).toBe(200);
-    const agentsBody = (await agentsRes.json()) as any;
-    expect(agentsBody.agents.map((a: any) => a.agent).sort()).toEqual([
-      "antigravity",
-      "claude-code",
-      "opencode",
-      "pi",
-    ]);
-
+    // Verify all individual /api/stats/* endpoints agree and respect filters.
     const ccSummary = (await (
-      await SELF.fetch("https://example.com/api/stats/summary?range=today&agent=claude-code")
+      await SELF.fetch(`https://example.com/api/stats/summary?range=today&endDate=${today}&agent=claude-code`)
     ).json()) as any;
-    expect(ccSummary.availableAgents.sort()).toEqual(["antigravity", "claude-code", "opencode", "pi"]);
-    expect(ccSummary.totals.prompts).toBe(1);
-    expect(ccSummary.totals.totalTokens).toBe(1500);
-    expect(ccSummary.totals.toolCalls).toBe(1);
+    expect(ccSummary.totals.prompts).toBe(2);
+    expect(ccSummary.totals.totalTokens).toBe(1_500);
+
+    const ccAgents = (await (
+      await SELF.fetch(`https://example.com/api/stats/agents?range=today&endDate=${today}&agent=claude-code`)
+    ).json()) as any;
+    expect(ccAgents.agents.map((a: any) => a.agent)).toEqual(["claude-code"]);
 
     const ccProjects = (await (
-      await SELF.fetch("https://example.com/api/stats/projects?range=today&agent=claude-code")
+      await SELF.fetch(`https://example.com/api/stats/projects?range=today&endDate=${today}&agent=claude-code`)
     ).json()) as any;
     expect(ccProjects.projects.map((p: any) => p.name)).toEqual(["beta"]);
 
     const ccModels = (await (
-      await SELF.fetch("https://example.com/api/stats/models?range=today&agent=claude-code")
+      await SELF.fetch(`https://example.com/api/stats/models?range=today&endDate=${today}&agent=claude-code`)
     ).json()) as any;
     expect(ccModels.models.map((m: any) => m.modelId)).toEqual(["claude-opus-5-5"]);
 
     const ccTools = (await (
-      await SELF.fetch("https://example.com/api/stats/tools?range=today&agent=claude-code")
+      await SELF.fetch(`https://example.com/api/stats/tools?range=today&endDate=${today}&agent=claude-code`)
     ).json()) as any;
     expect(ccTools.rows.map((r: any) => r.toolName)).toEqual(["Bash"]);
 
-    const ccSessions = (await (
-      await SELF.fetch("https://example.com/api/stats/sessions?range=today&agent=claude-code")
+    const sessionsBody = (await (
+      await SELF.fetch(`https://example.com/api/stats/sessions?range=today&endDate=${today}&agent=pi`)
     ).json()) as any;
-    expect(ccSessions.sessions.length).toBe(1);
-    expect(ccSessions.sessions[0].id).toBe("cc:s1");
-
-    // Re-ingesting an llm_call with cost_total = 0 updates it when incoming cost_total > 0,
-    // without overwriting an already-priced row.
-    const zeroCall = {
-      id: "ag:l-zero",
-      machine_id: "m1",
-      session_id: "ag:s1",
-      local_date: today,
-      source: "assistant",
-      provider: "google",
-      model_id: "gemini-4-neon",
-      input_tokens: 1000,
-      output_tokens: 100,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-      reasoning_tokens: 0,
-      total_tokens: 1100,
-      cost_total: 0,
-      cost_from_provider: 0,
-      deduped: 0,
-      created_at_ms: now - 5_000,
-    };
-    expect(
-      (await SELF.fetch("https://example.com/api/ingest", { method: "POST", headers: AUTH_HEADERS, body: JSON.stringify({ llm_calls: [zeroCall] }) })).status,
-    ).toBe(200);
-    expect(
-      (await SELF.fetch("https://example.com/api/ingest", {
-        method: "POST",
-        headers: AUTH_HEADERS,
-        body: JSON.stringify({ llm_calls: [{ ...zeroCall, cost_input: 0.003, cost_output: 0.0015, cost_total: 0.0045 }] }),
-      })).status,
-    ).toBe(200);
-    expect(
-      (await SELF.fetch("https://example.com/api/ingest", {
-        method: "POST",
-        headers: AUTH_HEADERS,
-        body: JSON.stringify({ llm_calls: [{ ...zeroCall, cost_total: 99.99, cost_from_provider: 1 }] }),
-      })).status,
-    ).toBe(200);
-
-    const agSummary = (await (
-      await SELF.fetch("https://example.com/api/stats/summary?range=today&agent=antigravity")
-    ).json()) as any;
-    expect(agSummary.totals.costTotal).toBeCloseTo(0.0045, 6);
+    expect(sessionsBody.sessions.length).toBe(1);
+    expect(sessionsBody.sessions[0].sessionName).toBe("Initial build");
+    expect(sessionsBody.sessions[0].endedAtMs).toBe(now);
+    expect(sessionsBody.sessions[0].prompts).toBe(1);
+    expect(sessionsBody.sessions[0].totalTokens).toBe(720);
   });
 });
