@@ -1,8 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { LOCAL_ONLY_SCHEMA_SQL, SHARED_SCHEMA_SQL } from "./schema.ts";
 import type { EstimatedCost, TokenCountsForPricing } from "./pricing.ts";
+import { LOCAL_ONLY_SCHEMA_SQL, SHARED_SCHEMA_SQL } from "./schema.ts";
 import { splitRunAcrossMidnights, type DailyRunSlice } from "./time.ts";
 
 export interface ProjectRow {
@@ -119,57 +119,131 @@ export interface TelemetryEventRow {
   created_at_ms: number;
 }
 
-export const SYNC_TABLES = [
-  "projects",
-  "sessions",
-  "agent_runs",
-  "agent_run_daily_slices",
-  "prompts",
-  "llm_calls",
-  "tool_calls",
-  "telemetry_events",
-] as const;
+export type SyncDirtyKind = "project" | "session" | "day";
+export const SYNC_KINDS = ["projects", "sessions", "days"] as const;
+export type SyncPendingCounts = Record<(typeof SYNC_KINDS)[number], number>;
 
-export type SyncTableName = (typeof SYNC_TABLES)[number];
+export interface SessionSummarySyncRow extends SessionRow {
+  agent: string;
+  prompts_count: number;
+  llm_calls_count: number;
+  total_tokens: number;
+  cost_total: number;
+  active_ms: number;
+  first_local_date: string | null;
+  last_local_date: string | null;
+}
 
-const SYNC_TABLE_CURSORS: Record<SyncTableName, { tsCol: string; idExpr: string }> = {
-  projects: { tsCol: "updated_at_ms", idExpr: "id" },
-  sessions: { tsCol: "updated_at_ms", idExpr: "id" },
-  agent_runs: { tsCol: "updated_at_ms", idExpr: "id" },
-  agent_run_daily_slices: { tsCol: "updated_at_ms", idExpr: "(run_id || ':' || local_date)" },
-  prompts: { tsCol: "created_at_ms", idExpr: "id" },
-  llm_calls: { tsCol: "created_at_ms", idExpr: "id" },
-  tool_calls: { tsCol: "created_at_ms", idExpr: "id" },
-  telemetry_events: { tsCol: "created_at_ms", idExpr: "id" },
-};
+export interface ClearDaySyncEntry {
+  machine_id: string;
+  local_date: string;
+}
 
-export interface SyncCursor {
-  cursorMs: number;
-  cursorId: string;
+export interface SessionDaySyncRow {
+  local_date: string;
+  machine_id: string;
+  session_id: string;
+  project_id: string;
+  agent: string;
+  has_prompts: number;
+}
+
+export interface DailyStatsSyncRow {
+  local_date: string;
+  machine_id: string;
+  project_id: string;
+  agent: string;
+  prompts: number;
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_total: number;
+  active_ms: number;
+  ui_wait_ms: number;
+  tool_calls: number;
+  tool_leaf_calls: number;
+  tool_errors: number;
+  last_event_ms: number | null;
+  updated_at_ms: number;
+}
+
+export interface DailyModelStatsSyncRow {
+  local_date: string;
+  machine_id: string;
+  project_id: string;
+  agent: string;
+  provider: string;
+  model_id: string;
+  thinking_level: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_total: number;
+  updated_at_ms: number;
+}
+
+export interface DailyToolStatsSyncRow {
+  local_date: string;
+  machine_id: string;
+  project_id: string;
+  agent: string;
+  tool_name: string;
+  total_calls: number;
+  leaf_calls: number;
+  nested_calls: number;
+  errors: number;
+  blocked: number;
+  duration_ms_sum: number;
+  duration_count: number;
+  updated_at_ms: number;
+}
+
+export interface DirtyAckItem {
+  kind: SyncDirtyKind;
+  entityKey: string;
+  dirtyVer: number;
 }
 
 export interface PendingSyncBatch {
   payload: {
+    version: 2;
     projects: ProjectRow[];
-    sessions: SessionRow[];
-    agent_runs: AgentRunRow[];
-    agent_run_daily_slices: AgentRunDailySliceRow[];
-    prompts: PromptRow[];
-    llm_calls: LlmCallRow[];
-    tool_calls: ToolCallRow[];
-    telemetry_events: TelemetryEventRow[];
+    sessions: SessionSummarySyncRow[];
+    clear_days: ClearDaySyncEntry[];
+    session_days: SessionDaySyncRow[];
+    daily_stats: DailyStatsSyncRow[];
+    daily_model_stats: DailyModelStatsSyncRow[];
+    daily_tool_stats: DailyToolStatsSyncRow[];
   };
-  cursors: Partial<Record<SyncTableName, SyncCursor>>;
+  acked: DirtyAckItem[];
   totalRows: number;
 }
 
-export interface SyncStateRow {
-  table_name: string;
-  cursor_ms: number;
-  cursor_id: string;
+export interface SyncRuntimeState {
   last_synced_at_ms: number | null;
   last_error: string | null;
+  consecutive_failures: number;
+  next_retry_at_ms: number;
 }
+
+interface DirtyRow {
+  entity_key: string;
+  dirty_ver: number;
+  dirty_at_ms: number;
+  replace_flag: number;
+}
+
+const MAX_DAY_BATCH_ROWS = 1_500;
+const MAX_BACKOFF_MS = 30 * 60_000;
+const BASE_BACKOFF_MS = 30_000;
 
 function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -203,8 +277,8 @@ export class TelemetryDb {
   }
 
   private migrate(): void {
-    // Always ensure local-only tables (including hook_state and importer_cursors) exist on v1 DBs too.
     this.db.exec(LOCAL_ONLY_SCHEMA_SQL);
+    this.db.prepare("INSERT OR IGNORE INTO sync_runtime (id) VALUES (1)").run();
 
     const hasV1 = this.db
       .prepare("SELECT version FROM schema_migrations WHERE version = 1")
@@ -215,17 +289,18 @@ export class TelemetryDb {
       try {
         this.db.exec(SHARED_SCHEMA_SQL);
         const now = Date.now();
-        this.db
-          .prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)")
-          .run(1, now);
-        this.db
-          .prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)")
-          .run(2, now);
+        const insertMig = this.db.prepare(
+          "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)",
+        );
+        insertMig.run(1, now);
+        insertMig.run(2, now);
+        insertMig.run(3, now);
         this.db.exec("COMMIT");
       } catch (err) {
         this.db.exec("ROLLBACK");
         throw err;
       }
+      return;
     }
 
     const hasV2 = this.db
@@ -250,16 +325,94 @@ export class TelemetryDb {
       }
     }
 
-    const insertSyncState = this.db.prepare(
-      "INSERT OR IGNORE INTO sync_state (table_name, cursor_ms, cursor_id) VALUES (?, 0, '')",
-    );
-    for (const table of SYNC_TABLES) {
-      insertSyncState.run(table);
+    const hasV3 = this.db
+      .prepare("SELECT version FROM schema_migrations WHERE version = 3")
+      .get() as { version: number } | undefined;
+
+    if (!hasV3) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const now = Date.now();
+        this.markAllDirtyForSync(now);
+        this.db
+          .prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)")
+          .run(3, now);
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+  }
+
+  markDirty(kind: SyncDirtyKind, entityKey: string, nowMs = Date.now(), replaceFlag = false): void {
+    if (!entityKey) return;
+    this.db
+      .prepare(
+        `INSERT INTO sync_dirty (kind, entity_key, dirty_ver, dirty_at_ms, replace_flag)
+         VALUES (?, ?, 1, ?, ?)
+         ON CONFLICT(kind, entity_key) DO UPDATE SET
+           dirty_ver = sync_dirty.dirty_ver + 1,
+           dirty_at_ms = MAX(sync_dirty.dirty_at_ms, excluded.dirty_at_ms),
+           replace_flag = MAX(sync_dirty.replace_flag, excluded.replace_flag)`,
+      )
+      .run(kind, entityKey, nowMs, replaceFlag ? 1 : 0);
+  }
+
+  markAllDirtyForSync(nowMs = Date.now()): void {
+    const projectIds = this.db.prepare("SELECT id FROM projects").all() as Array<{ id: string }>;
+    for (const p of projectIds) {
+      this.markDirty("project", p.id, nowMs, false);
+    }
+
+    this.markAllSessionsDirtyForSync(nowMs);
+
+    const dates = this.db
+      .prepare(
+        `SELECT DISTINCT local_date FROM (
+           SELECT local_date FROM prompts
+           UNION
+           SELECT local_date FROM llm_calls
+           UNION
+           SELECT local_date FROM tool_calls
+           UNION
+           SELECT local_date FROM agent_run_daily_slices
+         )`,
+      )
+      .all() as Array<{ local_date: string }>;
+    for (const d of dates) {
+      this.markDirty("day", d.local_date, nowMs, true);
+    }
+  }
+
+  markAllSessionsDirtyForSync(nowMs = Date.now()): void {
+    const sessionIds = this.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>;
+    for (const s of sessionIds) {
+      this.markDirty("session", s.id, nowMs, false);
+    }
+  }
+
+  markSessionDatesDirty(sessionId: string, nowMs = Date.now(), replaceFlag = false): void {
+    const dates = this.db
+      .prepare(
+        `SELECT DISTINCT local_date FROM (
+           SELECT local_date FROM prompts WHERE session_id = ?
+           UNION
+           SELECT local_date FROM llm_calls WHERE session_id = ?
+           UNION
+           SELECT local_date FROM tool_calls WHERE session_id = ?
+           UNION
+           SELECT local_date FROM agent_run_daily_slices WHERE session_id = ?
+         )`,
+      )
+      .all(sessionId, sessionId, sessionId, sessionId) as Array<{ local_date: string }>;
+    for (const d of dates) {
+      this.markDirty("day", d.local_date, nowMs, replaceFlag);
     }
   }
 
   upsertProject(row: ProjectRow): void {
-    this.db
+    const info = this.db
       .prepare(
         `INSERT INTO projects (id, machine_id, name, root_path, repo_remote, created_at_ms, updated_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -267,7 +420,10 @@ export class TelemetryDb {
            name = excluded.name,
            root_path = excluded.root_path,
            repo_remote = COALESCE(excluded.repo_remote, projects.repo_remote),
-           updated_at_ms = MAX(projects.updated_at_ms, excluded.updated_at_ms)`,
+           updated_at_ms = MAX(projects.updated_at_ms, excluded.updated_at_ms)
+         WHERE projects.name != excluded.name
+            OR projects.root_path != excluded.root_path
+            OR (excluded.repo_remote IS NOT NULL AND projects.repo_remote IS NOT excluded.repo_remote)`,
       )
       .run(
         row.id,
@@ -278,11 +434,18 @@ export class TelemetryDb {
         row.created_at_ms,
         row.updated_at_ms,
       );
+    if (info.changes > 0) {
+      this.markDirty("project", row.id, row.updated_at_ms);
+    }
   }
 
   upsertSession(row: SessionRow): void {
     const agent = row.agent && row.agent.trim().length > 0 ? row.agent.trim() : "pi";
-    this.db
+    const prev = this.db
+      .prepare("SELECT project_id, agent FROM sessions WHERE id = ?")
+      .get(row.id) as { project_id: string; agent: string } | undefined;
+
+    const info = this.db
       .prepare(
         `INSERT INTO sessions (
            id, machine_id, project_id, agent, mode, git_branch, session_name,
@@ -299,7 +462,16 @@ export class TelemetryDb {
            parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
            is_ephemeral = excluded.is_ephemeral,
            ended_at_ms = COALESCE(excluded.ended_at_ms, sessions.ended_at_ms),
-           updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)`,
+           updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)
+         WHERE sessions.project_id != excluded.project_id
+            OR sessions.agent != excluded.agent
+            OR sessions.mode != excluded.mode
+            OR COALESCE(excluded.git_branch, sessions.git_branch) IS NOT sessions.git_branch
+            OR COALESCE(excluded.session_name, sessions.session_name) IS NOT sessions.session_name
+            OR MAX(sessions.is_subagent, excluded.is_subagent) != sessions.is_subagent
+            OR COALESCE(excluded.parent_session_id, sessions.parent_session_id) IS NOT sessions.parent_session_id
+            OR sessions.is_ephemeral != excluded.is_ephemeral
+            OR COALESCE(excluded.ended_at_ms, sessions.ended_at_ms) IS NOT sessions.ended_at_ms`,
       )
       .run(
         row.id,
@@ -316,24 +488,43 @@ export class TelemetryDb {
         row.ended_at_ms,
         row.updated_at_ms,
       );
+
+    if (info.changes > 0) {
+      this.markDirty("session", row.id, row.updated_at_ms);
+      if (prev && (prev.project_id !== row.project_id || prev.agent !== agent)) {
+        this.markSessionDatesDirty(row.id, row.updated_at_ms, true);
+      }
+    }
   }
 
   updateSessionName(sessionId: string, sessionName: string | null, updatedAtMs: number): void {
-    this.db
-      .prepare("UPDATE sessions SET session_name = ?, updated_at_ms = ? WHERE id = ?")
-      .run(sessionName, updatedAtMs, sessionId);
+    const info = this.db
+      .prepare(
+        `UPDATE sessions
+         SET session_name = ?, updated_at_ms = MAX(updated_at_ms, ?)
+         WHERE id = ? AND session_name IS NOT ?`,
+      )
+      .run(sessionName, updatedAtMs, sessionId, sessionName);
+    if (info.changes > 0) {
+      this.markDirty("session", sessionId, updatedAtMs);
+    }
   }
 
   endSession(sessionId: string, endedAtMs: number): void {
-    this.db
+    const info = this.db
       .prepare(
-        "UPDATE sessions SET ended_at_ms = COALESCE(ended_at_ms, ?), updated_at_ms = MAX(updated_at_ms, ?) WHERE id = ?",
+        `UPDATE sessions
+         SET ended_at_ms = ?, updated_at_ms = MAX(updated_at_ms, ?)
+         WHERE id = ? AND ended_at_ms IS NULL`,
       )
       .run(endedAtMs, endedAtMs, sessionId);
+    if (info.changes > 0) {
+      this.markDirty("session", sessionId, endedAtMs);
+    }
   }
 
   insertPrompt(row: PromptRow): void {
-    this.db
+    const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO prompts (
            id, machine_id, session_id, local_date, source, delivery_mode,
@@ -351,10 +542,14 @@ export class TelemetryDb {
         row.image_count,
         row.created_at_ms,
       );
+    if (info.changes > 0) {
+      this.markDirty("day", row.local_date, row.created_at_ms);
+      this.markDirty("session", row.session_id, row.created_at_ms);
+    }
   }
 
   insertLlmCall(row: LlmCallRow): void {
-    this.db
+    const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO llm_calls (
            id, machine_id, session_id, local_date, source, provider, model_id,
@@ -392,6 +587,10 @@ export class TelemetryDb {
         row.deduped,
         row.created_at_ms,
       );
+    if (info.changes > 0) {
+      this.markDirty("day", row.local_date, row.created_at_ms);
+      this.markDirty("session", row.session_id, row.created_at_ms);
+    }
   }
 
   hasChildSessionLlmCalls(parentSessionId: string): boolean {
@@ -409,7 +608,19 @@ export class TelemetryDb {
   }
 
   markParentSubagentUsageDeduped(parentSessionId: string): void {
-    this.db
+    const affectedDates = this.db
+      .prepare(
+        `SELECT DISTINCT local_date
+         FROM llm_calls
+         WHERE session_id = ?
+           AND source = 'usage_entry:subagent'
+           AND deduped = 0`,
+      )
+      .all(parentSessionId) as Array<{ local_date: string }>;
+
+    if (affectedDates.length === 0) return;
+
+    const info = this.db
       .prepare(
         `UPDATE llm_calls
          SET deduped = 1
@@ -418,10 +629,18 @@ export class TelemetryDb {
            AND deduped = 0`,
       )
       .run(parentSessionId);
+
+    if (info.changes > 0) {
+      const now = Date.now();
+      for (const row of affectedDates) {
+        this.markDirty("day", row.local_date, now, true);
+      }
+      this.markDirty("session", parentSessionId, now);
+    }
   }
 
   insertToolCall(row: ToolCallRow): void {
-    this.db
+    const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO tool_calls (
            id, machine_id, session_id, local_date, tool_call_id,
@@ -441,6 +660,10 @@ export class TelemetryDb {
         row.blocked,
         row.created_at_ms,
       );
+    if (info.changes > 0) {
+      this.markDirty("day", row.local_date, row.created_at_ms);
+      this.markDirty("session", row.session_id, row.created_at_ms);
+    }
   }
 
   hasNonPrefixToolCalls(sessionId: string, excludedPrefix: string): boolean {
@@ -486,6 +709,8 @@ export class TelemetryDb {
     let updated = 0;
     let totalAddedUsd = 0;
     const updatedRows: LlmCallRow[] = [];
+    const dirtyDates = new Set<string>();
+    const dirtySessions = new Set<string>();
 
     if (!opts.dryRun) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -525,6 +750,8 @@ export class TelemetryDb {
           if (info.changes > 0) {
             updated += 1;
             totalAddedUsd += est.costTotal;
+            dirtyDates.add(row.local_date);
+            dirtySessions.add(row.session_id);
             updatedRows.push({
               ...row,
               cost_input: est.costInput,
@@ -542,6 +769,9 @@ export class TelemetryDb {
       }
 
       if (!opts.dryRun) {
+        const now = Date.now();
+        for (const d of dirtyDates) this.markDirty("day", d, now);
+        for (const sid of dirtySessions) this.markDirty("session", sid, now);
         this.db.exec("COMMIT");
       }
     } catch (err) {
@@ -611,6 +841,12 @@ export class TelemetryDb {
     slices: DailyRunSlice[],
     updatedAtMs: number,
   ): void {
+    const oldRows = this.db
+      .prepare("SELECT DISTINCT local_date FROM agent_run_daily_slices WHERE run_id = ?")
+      .all(runId) as Array<{ local_date: string }>;
+    const oldDates = new Set(oldRows.map((r) => r.local_date));
+    const newDates = new Set(slices.map((s) => s.localDate));
+
     this.db.prepare("DELETE FROM agent_run_daily_slices WHERE run_id = ?").run(runId);
     const insert = this.db.prepare(
       `INSERT INTO agent_run_daily_slices (
@@ -627,6 +863,18 @@ export class TelemetryDb {
         slice.uiWaitMs,
         updatedAtMs,
       );
+    }
+
+    if (oldDates.size > 0 || newDates.size > 0) {
+      for (const d of oldDates) {
+        if (!newDates.has(d)) {
+          this.markDirty("day", d, updatedAtMs, true);
+        }
+      }
+      for (const d of newDates) {
+        this.markDirty("day", d, updatedAtMs, false);
+      }
+      this.markDirty("session", sessionId, updatedAtMs);
     }
   }
 
@@ -768,14 +1016,17 @@ export class TelemetryDb {
 
         this.writeRunDailySlices(run.id, run.machine_id, run.session_id, slices, nowMs);
 
-        this.db
+        const sessInfo = this.db
           .prepare(
             `UPDATE sessions
-             SET ended_at_ms = COALESCE(ended_at_ms, ?),
+             SET ended_at_ms = ?,
                  updated_at_ms = MAX(updated_at_ms, ?)
-             WHERE id = ?`,
+             WHERE id = ? AND ended_at_ms IS NULL`,
           )
           .run(endedAtMs, nowMs, run.session_id);
+        if (sessInfo.changes > 0) {
+          this.markDirty("session", run.session_id, nowMs);
+        }
 
         this.db.exec("COMMIT");
         recovered += 1;
@@ -787,172 +1038,419 @@ export class TelemetryDb {
     return recovered;
   }
 
-  getSyncStates(): SyncStateRow[] {
-    return this.db
-      .prepare("SELECT table_name, cursor_ms, cursor_id, last_synced_at_ms, last_error FROM sync_state ORDER BY table_name")
-      .all() as unknown as SyncStateRow[];
-  }
+  private buildSessionSummary(sessionId: string): SessionSummarySyncRow | null {
+    const base = this.db
+      .prepare(
+        `SELECT id, machine_id, project_id, agent, mode, git_branch, session_name,
+                is_subagent, parent_session_id, is_ephemeral,
+                started_at_ms, ended_at_ms, updated_at_ms
+         FROM sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as (SessionRow & { agent: string }) | undefined;
+    if (!base) return null;
 
-  resetTableSyncCursor(tableName: SyncTableName): void {
-    this.db
-      .prepare("UPDATE sync_state SET cursor_ms = 0, cursor_id = '', last_error = NULL WHERE table_name = ?")
-      .run(tableName);
-  }
+    const prompts = this.db
+      .prepare("SELECT COUNT(*) AS cnt, MIN(local_date) AS min_d, MAX(local_date) AS max_d FROM prompts WHERE session_id = ?")
+      .get(sessionId) as { cnt: number; min_d: string | null; max_d: string | null };
 
-  resetAllSyncCursors(): void {
-    this.db
-      .prepare("UPDATE sync_state SET cursor_ms = 0, cursor_id = '', last_error = NULL")
-      .run();
-  }
+    const llm = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_total), 0) AS cost_total,
+                MIN(local_date) AS min_d,
+                MAX(local_date) AS max_d
+         FROM llm_calls
+         WHERE session_id = ? AND deduped = 0`,
+      )
+      .get(sessionId) as {
+      cnt: number;
+      total_tokens: number;
+      cost_total: number;
+      min_d: string | null;
+      max_d: string | null;
+    };
 
-  rewindSyncCursor(tableName: SyncTableName, tsMs: number): void {
-    if (!Number.isFinite(tsMs)) return;
-    const target = Math.max(0, Math.floor(tsMs) - 1);
-    this.db
-      .prepare("UPDATE sync_state SET cursor_ms = ?, cursor_id = '' WHERE table_name = ? AND cursor_ms > ?")
-      .run(target, tableName, target);
-  }
+    const slices = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(active_ms), 0) AS active_ms,
+                MIN(local_date) AS min_d,
+                MAX(local_date) AS max_d
+         FROM agent_run_daily_slices
+         WHERE session_id = ?`,
+      )
+      .get(sessionId) as { active_ms: number; min_d: string | null; max_d: string | null };
 
-  private getCursor(tableName: SyncTableName): SyncCursor {
-    const row = this.db
-      .prepare("SELECT cursor_ms, cursor_id FROM sync_state WHERE table_name = ?")
-      .get(tableName) as { cursor_ms: number; cursor_id: string } | undefined;
+    const mins = [prompts.min_d, llm.min_d, slices.min_d].filter((d): d is string => Boolean(d)).sort();
+    const maxs = [prompts.max_d, llm.max_d, slices.max_d].filter((d): d is string => Boolean(d)).sort();
+
     return {
-      cursorMs: row?.cursor_ms ?? 0,
-      cursorId: row?.cursor_id ?? "",
+      ...base,
+      prompts_count: prompts.cnt,
+      llm_calls_count: llm.cnt,
+      total_tokens: llm.total_tokens,
+      cost_total: llm.cost_total,
+      active_ms: slices.active_ms,
+      first_local_date: mins[0] ?? null,
+      last_local_date: maxs[maxs.length - 1] ?? null,
+    };
+  }
+
+  private buildDayRollups(
+    localDate: string,
+    updatedAtMs: number,
+    includeClearDays: boolean,
+    knownMachineIds: string[],
+  ): {
+    clear_days: ClearDaySyncEntry[];
+    session_days: SessionDaySyncRow[];
+    daily_stats: DailyStatsSyncRow[];
+    daily_model_stats: DailyModelStatsSyncRow[];
+    daily_tool_stats: DailyToolStatsSyncRow[];
+    rowCount: number;
+  } {
+    const dayMachineIds = new Set<string>();
+    const dailyStatsMap = new Map<string, DailyStatsSyncRow>();
+
+    const ensureDaily = (machineId: string, projectId: string, agent: string): DailyStatsSyncRow => {
+      dayMachineIds.add(machineId);
+      const key = `${machineId}\0${projectId}\0${agent}`;
+      let row = dailyStatsMap.get(key);
+      if (!row) {
+        row = {
+          local_date: localDate,
+          machine_id: machineId,
+          project_id: projectId,
+          agent,
+          prompts: 0,
+          llm_calls: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 0,
+          cost_total: 0,
+          active_ms: 0,
+          ui_wait_ms: 0,
+          tool_calls: 0,
+          tool_leaf_calls: 0,
+          tool_errors: 0,
+          last_event_ms: null,
+          updated_at_ms: updatedAtMs,
+        };
+        dailyStatsMap.set(key, row);
+      }
+      return row;
+    };
+
+    const noteEventMs = (target: DailyStatsSyncRow, ts: number | null) => {
+      if (ts !== null && (target.last_event_ms === null || ts > target.last_event_ms)) {
+        target.last_event_ms = ts;
+      }
+    };
+
+    const promptDaily = this.db
+      .prepare(
+        `SELECT pr.machine_id, s.project_id, s.agent, COUNT(*) AS cnt, MAX(pr.created_at_ms) AS max_ts
+         FROM prompts pr
+         JOIN sessions s ON s.id = pr.session_id
+         WHERE pr.local_date = ?
+         GROUP BY pr.machine_id, s.project_id, s.agent`,
+      )
+      .all(localDate) as Array<{ machine_id: string; project_id: string; agent: string; cnt: number; max_ts: number | null }>;
+    for (const r of promptDaily) {
+      const d = ensureDaily(r.machine_id, r.project_id, r.agent);
+      d.prompts += r.cnt;
+      noteEventMs(d, r.max_ts);
+    }
+
+    const sliceDaily = this.db
+      .prepare(
+        `SELECT sl.machine_id, s.project_id, s.agent,
+                COALESCE(SUM(sl.active_ms), 0) AS active_ms,
+                COALESCE(SUM(sl.ui_wait_ms), 0) AS ui_wait_ms,
+                MAX(sl.updated_at_ms) AS max_ts
+         FROM agent_run_daily_slices sl
+         JOIN sessions s ON s.id = sl.session_id
+         WHERE sl.local_date = ?
+         GROUP BY sl.machine_id, s.project_id, s.agent`,
+      )
+      .all(localDate) as Array<{
+      machine_id: string;
+      project_id: string;
+      agent: string;
+      active_ms: number;
+      ui_wait_ms: number;
+      max_ts: number | null;
+    }>;
+    for (const r of sliceDaily) {
+      const d = ensureDaily(r.machine_id, r.project_id, r.agent);
+      d.active_ms += r.active_ms;
+      d.ui_wait_ms += r.ui_wait_ms;
+      noteEventMs(d, r.max_ts);
+    }
+
+    const sessionDayRows = this.db
+      .prepare(
+        `SELECT machine_id, session_id, project_id, agent, MAX(has_prompts) AS has_prompts
+         FROM (
+           SELECT pr.machine_id, pr.session_id, s.project_id, s.agent, 1 AS has_prompts
+           FROM prompts pr
+           JOIN sessions s ON s.id = pr.session_id
+           WHERE pr.local_date = ?
+           UNION ALL
+           SELECT l.machine_id, l.session_id, s.project_id, s.agent, 0 AS has_prompts
+           FROM llm_calls l
+           JOIN sessions s ON s.id = l.session_id
+           WHERE l.local_date = ? AND l.deduped = 0
+           UNION ALL
+           SELECT sl.machine_id, sl.session_id, s.project_id, s.agent, 0 AS has_prompts
+           FROM agent_run_daily_slices sl
+           JOIN sessions s ON s.id = sl.session_id
+           WHERE sl.local_date = ?
+         )
+         GROUP BY session_id`,
+      )
+      .all(localDate, localDate, localDate) as Array<Omit<SessionDaySyncRow, "local_date">>;
+
+    const session_days: SessionDaySyncRow[] = sessionDayRows.map((r) => {
+      dayMachineIds.add(r.machine_id);
+      return { local_date: localDate, ...r };
+    });
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT l.machine_id, s.project_id, s.agent,
+                l.provider, l.model_id,
+                COALESCE(NULLIF(l.thinking_level, ''), 'default') AS thinking_level,
+                COUNT(*) AS calls,
+                COALESCE(SUM(l.input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(l.output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(l.cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(l.cache_write_tokens), 0) AS cache_write_tokens,
+                COALESCE(SUM(l.reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(l.total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(l.cost_total), 0) AS cost_total,
+                MAX(l.created_at_ms) AS max_ts
+         FROM llm_calls l
+         JOIN sessions s ON s.id = l.session_id
+         WHERE l.local_date = ? AND l.deduped = 0
+         GROUP BY l.machine_id, s.project_id, s.agent, l.provider, l.model_id, COALESCE(NULLIF(l.thinking_level, ''), 'default')`,
+      )
+      .all(localDate) as Array<Omit<DailyModelStatsSyncRow, "local_date" | "updated_at_ms"> & { max_ts: number | null }>;
+
+    const daily_model_stats: DailyModelStatsSyncRow[] = modelRows.map(({ max_ts, ...r }) => {
+      const d = ensureDaily(r.machine_id, r.project_id, r.agent);
+      d.llm_calls += r.calls;
+      d.input_tokens += r.input_tokens;
+      d.output_tokens += r.output_tokens;
+      d.cache_read_tokens += r.cache_read_tokens;
+      d.cache_write_tokens += r.cache_write_tokens;
+      d.reasoning_tokens += r.reasoning_tokens;
+      d.total_tokens += r.total_tokens;
+      d.cost_total += r.cost_total;
+      noteEventMs(d, max_ts);
+      return {
+        local_date: localDate,
+        ...r,
+        updated_at_ms: updatedAtMs,
+      };
+    });
+
+    const toolRows = this.db
+      .prepare(
+        `SELECT t.machine_id, s.project_id, s.agent, t.tool_name,
+                COUNT(*) AS total_calls,
+                COALESCE(SUM(CASE
+                  WHEN NOT EXISTS (
+                    SELECT 1 FROM tool_calls c
+                    WHERE c.session_id = t.session_id
+                      AND c.parent_tool_call_id = t.tool_call_id
+                  ) THEN 1 ELSE 0
+                END), 0) AS leaf_calls,
+                COALESCE(SUM(CASE WHEN t.parent_tool_call_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS nested_calls,
+                COALESCE(SUM(t.is_error), 0) AS errors,
+                COALESCE(SUM(t.blocked), 0) AS blocked,
+                COALESCE(SUM(t.duration_ms), 0) AS duration_ms_sum,
+                COUNT(t.duration_ms) AS duration_count,
+                MAX(t.created_at_ms) AS max_ts
+         FROM tool_calls t
+         JOIN sessions s ON s.id = t.session_id
+         WHERE t.local_date = ?
+         GROUP BY t.machine_id, s.project_id, s.agent, t.tool_name`,
+      )
+      .all(localDate) as Array<Omit<DailyToolStatsSyncRow, "local_date" | "updated_at_ms"> & { max_ts: number | null }>;
+
+    const daily_tool_stats: DailyToolStatsSyncRow[] = toolRows.map(({ max_ts, ...r }) => {
+      const d = ensureDaily(r.machine_id, r.project_id, r.agent);
+      d.tool_calls += r.total_calls;
+      d.tool_leaf_calls += r.leaf_calls;
+      d.tool_errors += r.errors;
+      noteEventMs(d, max_ts);
+      return {
+        local_date: localDate,
+        ...r,
+        updated_at_ms: updatedAtMs,
+      };
+    });
+
+    const clear_days: ClearDaySyncEntry[] = [];
+    if (includeClearDays) {
+      for (const m of knownMachineIds) dayMachineIds.add(m);
+      for (const machine_id of dayMachineIds) {
+        clear_days.push({ machine_id, local_date: localDate });
+      }
+    }
+
+    const daily_stats = Array.from(dailyStatsMap.values());
+    const rowCount =
+      session_days.length + daily_stats.length + daily_model_stats.length + daily_tool_stats.length;
+
+    return {
+      clear_days,
+      session_days,
+      daily_stats,
+      daily_model_stats,
+      daily_tool_stats,
+      rowCount,
     };
   }
 
   /**
-   * Drains parent tables (`projects`, `sessions`, `agent_runs`) fully before sending child rows
-   * so foreign key constraints in D1 never fail during large backfills or imports.
+   * Drains dirty parent entities (`projects`, then `sessions`) fully before emitting
+   * dirty `day` rollup buckets so D1 foreign key constraints never fail.
    */
-  getPendingSyncBatch(limitPerTable: number): PendingSyncBatch {
-    const cursors: Partial<Record<SyncTableName, SyncCursor>> = {};
-
-    const readCursorRows = <T>(tableName: SyncTableName): T[] => {
-      const { tsCol, idExpr } = SYNC_TABLE_CURSORS[tableName];
-      const c = this.getCursor(tableName);
-      const rows = this.db
-        .prepare(
-          `SELECT *, ${tsCol} AS _cursor_ms, ${idExpr} AS _cursor_id FROM ${tableName}
-           WHERE (${tsCol} > ?) OR (${tsCol} = ? AND ${idExpr} > ?)
-           ORDER BY ${tsCol} ASC, ${idExpr} ASC
-           LIMIT ?`,
-        )
-        .all(c.cursorMs, c.cursorMs, c.cursorId, limitPerTable) as Array<T & { _cursor_ms: number; _cursor_id: string }>;
-
-      if (rows.length === 0) return [];
-      const last = rows[rows.length - 1];
-      cursors[tableName] = { cursorMs: last._cursor_ms, cursorId: last._cursor_id };
-      return rows.map(({ _cursor_ms: _m, _cursor_id: _i, ...rest }) => rest as T);
+  getPendingSyncBatch(limitPerStage = 200): PendingSyncBatch {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limitPerStage)));
+    const payload: PendingSyncBatch["payload"] = {
+      version: 2,
+      projects: [],
+      sessions: [],
+      clear_days: [],
+      session_days: [],
+      daily_stats: [],
+      daily_model_stats: [],
+      daily_tool_stats: [],
     };
+    const acked: DirtyAckItem[] = [];
 
-    const projects = readCursorRows<ProjectRow>("projects");
-    if (projects.length >= limitPerTable) {
-      return {
-        payload: {
-          projects,
-          sessions: [],
-          agent_runs: [],
-          agent_run_daily_slices: [],
-          prompts: [],
-          llm_calls: [],
-          tool_calls: [],
-          telemetry_events: [],
-        },
-        cursors,
-        totalRows: projects.length,
-      };
+    const selectDirty = this.db.prepare(
+      `SELECT entity_key, dirty_ver, dirty_at_ms, replace_flag
+       FROM sync_dirty
+       WHERE kind = ?
+       ORDER BY dirty_at_ms ASC, entity_key ASC
+       LIMIT ?`,
+    );
+
+    const dirtyProjects = selectDirty.all("project", safeLimit + 1) as unknown as DirtyRow[];
+
+    const hasMoreProjects = dirtyProjects.length > safeLimit;
+    const projectSlice = hasMoreProjects ? dirtyProjects.slice(0, safeLimit) : dirtyProjects;
+    const selectProject = this.db.prepare(
+      `SELECT id, machine_id, name, root_path, repo_remote, created_at_ms, updated_at_ms
+       FROM projects WHERE id = ?`,
+    );
+    for (const dp of projectSlice) {
+      const row = selectProject.get(dp.entity_key) as ProjectRow | undefined;
+      if (row) payload.projects.push(row);
+      acked.push({ kind: "project", entityKey: dp.entity_key, dirtyVer: dp.dirty_ver });
+    }
+    if (hasMoreProjects) {
+      return { payload, acked, totalRows: payload.projects.length };
     }
 
-    const sessions = readCursorRows<SessionRow>("sessions");
-    if (sessions.length >= limitPerTable) {
-      return {
-        payload: {
-          projects,
-          sessions,
-          agent_runs: [],
-          agent_run_daily_slices: [],
-          prompts: [],
-          llm_calls: [],
-          tool_calls: [],
-          telemetry_events: [],
-        },
-        cursors,
-        totalRows: projects.length + sessions.length,
-      };
+    const dirtySessions = selectDirty.all("session", safeLimit + 1) as unknown as DirtyRow[];
+
+    const hasMoreSessions = dirtySessions.length > safeLimit;
+    const sessionSlice = hasMoreSessions ? dirtySessions.slice(0, safeLimit) : dirtySessions;
+    for (const ds of sessionSlice) {
+      const row = this.buildSessionSummary(ds.entity_key);
+      if (row) payload.sessions.push(row);
+      acked.push({ kind: "session", entityKey: ds.entity_key, dirtyVer: ds.dirty_ver });
+    }
+    if (hasMoreSessions) {
+      return { payload, acked, totalRows: payload.projects.length + payload.sessions.length };
     }
 
-    const agent_runs = readCursorRows<AgentRunRow>("agent_runs");
-    if (agent_runs.length >= limitPerTable) {
-      return {
-        payload: {
-          projects,
-          sessions,
-          agent_runs,
-          agent_run_daily_slices: [],
-          prompts: [],
-          llm_calls: [],
-          tool_calls: [],
-          telemetry_events: [],
-        },
-        cursors,
-        totalRows: projects.length + sessions.length + agent_runs.length,
-      };
-    }
+    const dayLimit = Math.max(1, Math.min(safeLimit, 10));
+    const dirtyDays = selectDirty.all("day", dayLimit) as unknown as DirtyRow[];
 
-    const payload = {
-      projects,
-      sessions,
-      agent_runs,
-      agent_run_daily_slices: readCursorRows<AgentRunDailySliceRow>("agent_run_daily_slices"),
-      prompts: readCursorRows<PromptRow>("prompts"),
-      llm_calls: readCursorRows<LlmCallRow>("llm_calls"),
-      tool_calls: readCursorRows<ToolCallRow>("tool_calls"),
-      telemetry_events: readCursorRows<TelemetryEventRow>("telemetry_events"),
-    };
+    if (dirtyDays.length > 0) {
+      const knownMachines = (
+        this.db
+          .prepare("SELECT DISTINCT machine_id FROM projects UNION SELECT DISTINCT machine_id FROM sessions")
+          .all() as Array<{ machine_id: string }>
+      ).map((r) => r.machine_id);
+
+      let runningRows = payload.projects.length + payload.sessions.length;
+      let daysEmitted = 0;
+
+      for (const dd of dirtyDays) {
+        const built = this.buildDayRollups(
+          dd.entity_key,
+          dd.dirty_at_ms,
+          dd.replace_flag === 1,
+          knownMachines,
+        );
+        if (daysEmitted > 0 && runningRows + built.rowCount > MAX_DAY_BATCH_ROWS) {
+          break;
+        }
+        payload.clear_days.push(...built.clear_days);
+        payload.session_days.push(...built.session_days);
+        payload.daily_stats.push(...built.daily_stats);
+        payload.daily_model_stats.push(...built.daily_model_stats);
+        payload.daily_tool_stats.push(...built.daily_tool_stats);
+        acked.push({ kind: "day", entityKey: dd.entity_key, dirtyVer: dd.dirty_ver });
+        runningRows += built.rowCount;
+        daysEmitted += 1;
+      }
+    }
 
     const totalRows =
       payload.projects.length +
       payload.sessions.length +
-      payload.agent_runs.length +
-      payload.agent_run_daily_slices.length +
-      payload.prompts.length +
-      payload.llm_calls.length +
-      payload.tool_calls.length +
-      payload.telemetry_events.length;
+      payload.session_days.length +
+      payload.daily_stats.length +
+      payload.daily_model_stats.length +
+      payload.daily_tool_stats.length;
 
-    return { payload, cursors, totalRows };
+    return { payload, acked, totalRows };
   }
 
-  countPendingSyncRows(): Record<SyncTableName, number> {
-    const counts = {} as Record<SyncTableName, number>;
-    for (const tableName of SYNC_TABLES) {
-      const { tsCol, idExpr } = SYNC_TABLE_CURSORS[tableName];
-      const c = this.getCursor(tableName);
-      const row = this.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM ${tableName}
-           WHERE (${tsCol} > ?) OR (${tsCol} = ? AND ${idExpr} > ?)`,
-        )
-        .get(c.cursorMs, c.cursorMs, c.cursorId) as { cnt: number };
-      counts[tableName] = row.cnt;
+  countPendingSyncRows(): SyncPendingCounts {
+    const counts: SyncPendingCounts = { projects: 0, sessions: 0, days: 0 };
+    const rows = this.db
+      .prepare("SELECT kind, COUNT(*) AS cnt FROM sync_dirty GROUP BY kind")
+      .all() as Array<{ kind: SyncDirtyKind; cnt: number }>;
+    for (const r of rows) {
+      if (r.kind === "project") counts.projects = r.cnt;
+      else if (r.kind === "session") counts.sessions = r.cnt;
+      else if (r.kind === "day") counts.days = r.cnt;
     }
     return counts;
   }
 
-  advanceSyncCursors(cursors: Partial<Record<SyncTableName, SyncCursor>>, syncedAtMs: number): void {
+  clearSyncedDirty(acked: DirtyAckItem[], syncedAtMs: number): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const stmt = this.db.prepare(
-        `UPDATE sync_state
-         SET cursor_ms = ?, cursor_id = ?, last_synced_at_ms = ?, last_error = NULL
-         WHERE table_name = ?`,
+      const del = this.db.prepare(
+        "DELETE FROM sync_dirty WHERE kind = ? AND entity_key = ? AND dirty_ver <= ?",
       );
-      for (const [table, cursor] of Object.entries(cursors) as Array<[SyncTableName, SyncCursor]>) {
-        stmt.run(cursor.cursorMs, cursor.cursorId, syncedAtMs, table);
+      for (const item of acked) {
+        del.run(item.kind, item.entityKey, item.dirtyVer);
       }
+      this.db
+        .prepare(
+          `UPDATE sync_runtime
+           SET last_synced_at_ms = ?,
+               last_error = NULL,
+               consecutive_failures = 0,
+               next_retry_at_ms = 0
+           WHERE id = 1`,
+        )
+        .run(syncedAtMs);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -960,8 +1458,40 @@ export class TelemetryDb {
     }
   }
 
-  recordSyncError(errorMessage: string): void {
-    this.db.prepare("UPDATE sync_state SET last_error = ?").run(errorMessage.slice(0, 500));
+  getSyncRuntime(): SyncRuntimeState {
+    const row = this.db
+      .prepare(
+        `SELECT last_synced_at_ms, last_error, consecutive_failures, next_retry_at_ms
+         FROM sync_runtime
+         WHERE id = 1`,
+      )
+      .get() as SyncRuntimeState | undefined;
+    return (
+      row ?? {
+        last_synced_at_ms: null,
+        last_error: null,
+        consecutive_failures: 0,
+        next_retry_at_ms: 0,
+      }
+    );
+  }
+
+  recordSyncError(errorMessage: string, nowMs = Date.now(), retryAfterMs?: number): void {
+    const cur = this.getSyncRuntime();
+    const failures = cur.consecutive_failures + 1;
+    const computedBackoff =
+      retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? Math.round(retryAfterMs)
+        : Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(10, failures - 1)));
+    this.db
+      .prepare(
+        `UPDATE sync_runtime
+         SET last_error = ?,
+             consecutive_failures = ?,
+             next_retry_at_ms = ?
+         WHERE id = 1`,
+      )
+      .run(errorMessage.slice(0, 500), failures, nowMs + computedBackoff);
   }
 
   close(): void {

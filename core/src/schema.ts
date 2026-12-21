@@ -1,7 +1,8 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
- * Shared relational schema matching `app/migrations/0001_initial.sql` + `0002_add_agent.sql`.
+ * Local raw relational schema matching `app/migrations/0001_initial.sql` + `0002_add_agent.sql`.
+ * Cloudflare D1 stores pre-aggregated rollups via `app/migrations/0003_rollups.sql`.
  * Must stay free of PRAGMA statements so both node:sqlite and Cloudflare D1 apply it cleanly.
  */
 export const SHARED_SCHEMA_SQL = `
@@ -166,6 +167,23 @@ CREATE TABLE IF NOT EXISTS sync_state (
   cursor_id TEXT NOT NULL DEFAULT '',
   last_synced_at_ms INTEGER,
   last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_dirty (
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  dirty_ver INTEGER NOT NULL DEFAULT 1,
+  dirty_at_ms INTEGER NOT NULL,
+  replace_flag INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (kind, entity_key)
+);
+
+CREATE TABLE IF NOT EXISTS sync_runtime (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_synced_at_ms INTEGER,
+  last_error TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  next_retry_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS hook_state (
