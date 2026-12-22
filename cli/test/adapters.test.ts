@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { TelemetryConfig } from "../../core/src/config.ts";
 import { TelemetryDb } from "../../core/src/db.ts";
 import { normalizeModelInfo } from "../../core/src/model.ts";
@@ -1296,5 +1297,124 @@ describe("Multi-Agent Adapters", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("subscribes to OpenCode v2 events, coalesces bursts, schedules trailing sync, and cleans up on dispose", async () => {
+    type SpawnOptions = { detached: boolean; stdio: string };
+    type SubscribeOpts = { types: string[]; signal: AbortSignal };
+    type PluginModule = {
+      TRIGGER_EVENT_TYPES: string[];
+      createOpenCodeTelemetryPlugin: (opts?: {
+        cliBin?: string;
+        coalesceMs?: number;
+        minIntervalMs?: number;
+        spawnImpl?: (cmd: string, args: string[], options: SpawnOptions) => { unref: () => void };
+      }) => {
+        id: string;
+        setup: (ctx: {
+          event: { subscribe: (opts: SubscribeOpts) => AsyncIterable<unknown> };
+        }) => () => void;
+      };
+      default: { id: string; setup: (...args: unknown[]) => unknown };
+    };
+
+    const pluginUrl = new URL("../../adapters/opencode/telemetry.js", import.meta.url).href;
+    const mod = (await import(pluginUrl)) as PluginModule;
+    assert.equal(mod.default.id, "agent-telemetry");
+    assert.equal(typeof mod.default.setup, "function");
+
+    const spawns: Array<{ cmd: string; args: string[]; options: SpawnOptions }> = [];
+    let unrefCount = 0;
+    let sub!: SubscribeOpts;
+    const queue: unknown[] = [];
+    let waiter: (() => void) | null = null;
+    let closed = false;
+
+    const wake = () => {
+      const w = waiter;
+      waiter = null;
+      w?.();
+    };
+    const pushEvent = (ev: unknown) => {
+      queue.push(ev);
+      wake();
+    };
+    const closeStream = () => {
+      closed = true;
+      wake();
+    };
+
+    const stream: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            while (queue.length === 0 && !closed) {
+              await new Promise<void>((resolve) => {
+                waiter = resolve;
+              });
+            }
+            if (queue.length > 0) {
+              return { value: queue.shift(), done: false };
+            }
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    };
+
+    const plugin = mod.createOpenCodeTelemetryPlugin({
+      cliBin: "/tmp/fake-cli",
+      coalesceMs: 15,
+      minIntervalMs: 80,
+      spawnImpl(cmd, args, options) {
+        spawns.push({ cmd, args, options });
+        return {
+          unref() {
+            unrefCount += 1;
+          },
+        };
+      },
+    });
+
+    const dispose = plugin.setup({
+      event: {
+        subscribe(opts) {
+          sub = opts;
+          opts.signal.addEventListener("abort", closeStream, { once: true });
+          return stream;
+        },
+      },
+    });
+
+    assert.equal(typeof dispose, "function");
+    assert.ok(sub);
+    assert.deepEqual(sub.types, mod.TRIGGER_EVENT_TYPES);
+    assert.equal(sub.signal.aborted, false);
+
+    // Rapid paired events coalesce into one spawn.
+    pushEvent({ type: "session.step.ended" });
+    pushEvent({ type: "session.execution.succeeded" });
+    await delay(40);
+    assert.equal(spawns.length, 1);
+    assert.equal(unrefCount, 1);
+    assert.deepEqual(spawns[0], {
+      cmd: "/tmp/fake-cli",
+      args: ["import", "opencode", "--sync", "--background"],
+      options: { detached: true, stdio: "ignore" },
+    });
+
+    // Event arriving within minIntervalMs is NOT dropped — triggers a trailing spawn.
+    pushEvent({ type: "session.execution.succeeded" });
+    await delay(30);
+    assert.equal(spawns.length, 1);
+    await delay(70);
+    assert.equal(spawns.length, 2);
+
+    pushEvent({ type: "session.step.ended" });
+    await delay(5);
+    dispose();
+    assert.equal(sub.signal.aborted, true);
+    await delay(110);
+    assert.equal(spawns.length, 2);
   });
 });
