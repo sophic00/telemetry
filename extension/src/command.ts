@@ -1,4 +1,5 @@
 import type { TelemetryCollector } from "./collector.ts";
+import { fmtTokens } from "./format.ts";
 import type { AutocompleteItem, ExtensionAPI } from "./pi-types.ts";
 import {
   getAgentsBreakdown,
@@ -23,12 +24,6 @@ const SUBCOMMANDS: AutocompleteItem[] = [
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
 }
 
 function fmtCost(n: number): string {

@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../../core/src/config.ts";
 import { TelemetryDb } from "../../core/src/db.ts";
+import { fmtTokens } from "../../core/src/format.ts";
 import { loadPricingCatalog } from "../../core/src/pricing.ts";
 import {
   getAgentsBreakdown,
@@ -66,12 +67,6 @@ function spawnBackgroundSync(): void {
   } catch {
     // Never disrupt hook callers if background spawn fails.
   }
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
 }
 
 function fmtCost(n: number): string {

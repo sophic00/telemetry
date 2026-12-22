@@ -1,3 +1,5 @@
+import { fmtTokens } from "./format.js";
+
 const state = {
   range: "30d",
   agent: "all",
@@ -58,13 +60,6 @@ const METRIC_META = {
 
 function fmtInt(n) {
   return Math.round(Number(n) || 0).toLocaleString("en-US");
-}
-
-function fmtTokens(n) {
-  const v = Number(n) || 0;
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
-  return String(Math.round(v));
 }
 
 function fmtCost(n) {
