@@ -7,5 +7,5 @@
   if (theme) document.documentElement.dataset.theme = theme;
   const isDark = theme ? theme === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = isDark ? "#0d1218" : "#f3f5f7";
+  if (meta) meta.content = isDark ? "#101412" : "#eaf0eb";
 }

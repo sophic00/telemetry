@@ -5,269 +5,118 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Telemetry</title>
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#f3f5f7" />
+    <meta name="theme-color" content="#eaf0eb" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <script src="/theme.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..700&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="modulepreload" href="/format.js" />
+    <link rel="modulepreload" href="/series.js" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
-        <div class="brand-group">
-          <span class="brand-mark" aria-hidden="true">T</span>
-          <div>
-            <h1 class="brand-title">Telemetry</h1>
-            <p class="brand-sub" id="sync-status">Loading metrics...</p>
-          </div>
+        <div class="brand">
+          <h1>Telemetry</h1>
+          <p id="sync-status" class="quiet"></p>
         </div>
 
         <div class="controls">
-          <div class="segmented" role="group" aria-label="Date range">
-            <button type="button" class="seg-btn" data-range="today">Today</button>
-            <button type="button" class="seg-btn" data-range="7d">7D</button>
-            <button type="button" class="seg-btn active" data-range="30d">30D</button>
-            <button type="button" class="seg-btn" data-range="all">All</button>
+          <div id="filters" class="filters">
+            <div class="segmented" role="group" aria-label="Date range">
+              <button type="button" data-range="today">Today</button>
+              <button type="button" data-range="7d">7 days</button>
+              <button type="button" data-range="30d">30 days</button>
+              <button type="button" data-range="all">All time</button>
+            </div>
+            <select id="agent-filter" class="control" aria-label="Agent">
+              <option value="all">All agents</option>
+            </select>
+            <select id="project-filter" class="control" aria-label="Project">
+              <option value="all">All projects</option>
+            </select>
+            <button type="button" id="refresh-btn" class="control">Refresh</button>
           </div>
-
-          <label class="sr-only" for="agent-filter">Agent filter</label>
-          <select id="agent-filter" class="select-input">
-            <option value="all">All agents</option>
-          </select>
-
-          <label class="sr-only" for="project-filter">Project filter</label>
-          <select id="project-filter" class="select-input">
-            <option value="all">All projects</option>
-          </select>
-
-          <button type="button" id="refresh-btn" class="action-btn">Refresh</button>
-          <button
-            type="button"
-            id="theme-toggle"
-            class="action-btn theme-toggle"
-            aria-label="Dark mode"
-            aria-pressed="false"
-            title="Switch to dark mode"
-          >
-            <svg
-              class="icon-moon"
-              viewBox="0 0 24 24"
-              width="16"
-              height="16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
+          <button type="button" id="theme-toggle" class="control icon-btn" aria-label="Dark mode" aria-pressed="false">
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
             </svg>
-            <svg
-              class="icon-sun"
-              viewBox="0 0 24 24"
-              width="16"
-              height="16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
               <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              <path
+                d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"
+              />
             </svg>
           </button>
         </div>
       </header>
 
-      <section id="auth-banner" class="panel auth-banner" hidden>
-        <form id="auth-form" class="auth-form">
-          <label for="token-input" class="auth-label">Dashboard token required</label>
-          <input
-            id="token-input"
-            type="password"
-            class="text-input"
-            placeholder="Paste DASHBOARD_TOKEN"
-            autocomplete="off"
-            required
-          />
-          <button type="submit" class="action-btn">Unlock</button>
+      <p id="error-banner" class="error-banner" role="alert" hidden></p>
+
+      <section id="lock" class="lock" hidden>
+        <form id="auth-form">
+          <h2>Unlock your dashboard</h2>
+          <label for="token-input">Dashboard token</label>
+          <div class="lock-row">
+            <input id="token-input" type="password" class="control" autocomplete="off" required />
+            <button type="submit" class="control primary">Unlock</button>
+          </div>
+          <p id="auth-hint" class="quiet" role="status"></p>
         </form>
       </section>
 
-      <section id="error-banner" class="panel error-banner" hidden></section>
+      <main id="dashboard" hidden>
+        <section class="overview" aria-label="Overview">
+          <div id="metric-rail" class="rail" role="group" aria-label="Choose what the chart shows"></div>
 
-      <main class="workspace">
-        <section class="panel kpi-strip" aria-label="Summary totals">
-          <div class="kpi-cell">
-            <div class="kpi-label">Prompts</div>
-            <div class="kpi-value" id="kpi-prompts">—</div>
-            <div class="kpi-meta" id="kpi-sessions">0 sessions</div>
-          </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">Estimated cost</div>
-            <div class="kpi-value accent-amber" id="kpi-cost">—</div>
-            <div class="kpi-meta" id="kpi-llm-calls">0 LLM calls</div>
-          </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">Tokens</div>
-            <div class="kpi-value accent-cobalt" id="kpi-tokens">—</div>
-            <div class="kpi-meta" id="kpi-cache">0.0% cache hit</div>
-          </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">Active agent hours</div>
-            <div class="kpi-value accent-pine" id="kpi-hours">—</div>
-            <div class="kpi-meta" id="kpi-ui-wait">0m UI wait excluded</div>
-          </div>
-          <div class="kpi-cell">
-            <div class="kpi-label">Tool calls</div>
-            <div class="kpi-value" id="kpi-tools">—</div>
-            <div class="kpi-meta" id="kpi-tool-errors">0.0% error rate</div>
-          </div>
-        </section>
-
-        <section class="panel chart-panel" aria-label="Daily activity">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">Daily activity</h2>
-              <p class="panel-note" id="chart-hover-readout">Hover or focus a day bar to inspect exact figures.</p>
-            </div>
-            <div class="segmented" role="group" aria-label="Chart metric">
-              <button type="button" class="seg-btn active" data-metric="costTotal">Cost</button>
-              <button type="button" class="seg-btn" data-metric="totalTokens">Tokens</button>
-              <button type="button" class="seg-btn" data-metric="activeMs">Hours</button>
-              <button type="button" class="seg-btn" data-metric="prompts">Prompts</button>
-            </div>
-          </div>
-          <div id="chart-container" class="chart-container"></div>
-        </section>
-
-        <section id="agents-panel" class="panel table-panel" aria-label="Agents" hidden>
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">Agents</h2>
-              <p class="panel-note">Usage broken down across Pi, Claude Code, Antigravity, and OpenCode</p>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Agent</th>
-                  <th class="num">Sess</th>
-                  <th class="num">Prompts</th>
-                  <th class="num">Tokens</th>
-                  <th class="num">Tools</th>
-                  <th class="num">Hours</th>
-                  <th class="num">Cost</th>
-                </tr>
-              </thead>
-              <tbody id="agents-tbody"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <div class="two-col">
-          <section class="panel table-panel" aria-label="Models">
-            <div class="panel-header">
+          <div class="sheet">
+            <div class="section-head">
               <div>
-                <h2 class="panel-title">Models</h2>
-                <p class="panel-note">Grouped by physical model across all thinking levels</p>
+                <h2 id="chart-title"></h2>
+                <p id="chart-note" class="quiet"></p>
               </div>
+              <button type="button" id="chart-view-btn" class="text-btn">Show as table</button>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Model</th>
-                    <th class="num">Calls</th>
-                    <th class="num">Tokens</th>
-                    <th class="num">Reason</th>
-                    <th class="num">Cost</th>
-                  </tr>
-                </thead>
-                <tbody id="models-tbody"></tbody>
-              </table>
+            <div id="agent-band" class="band" role="img"></div>
+            <div id="chart" class="chart"></div>
+            <div id="chart-table" class="table-wrap chart-table" tabindex="0" role="region" aria-label="Chart data" hidden></div>
+            <div id="agents-table" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <div class="columns">
+          <section aria-labelledby="models-title">
+            <div class="section-head">
+              <h2 id="models-title">Models</h2>
+              <p id="models-note" class="quiet"></p>
             </div>
+            <div id="models-table" class="table-wrap"></div>
           </section>
-
-          <section class="panel table-panel" aria-label="Projects">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">Projects</h2>
-                <p class="panel-note">Grouped by repository root across machines</p>
-              </div>
+          <section aria-labelledby="projects-title">
+            <div class="section-head">
+              <h2 id="projects-title">Projects</h2>
+              <p id="projects-note" class="quiet"></p>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Project</th>
-                    <th class="num">Sess</th>
-                    <th class="num">Prompts</th>
-                    <th class="num">Hours</th>
-                    <th class="num">Cost</th>
-                  </tr>
-                </thead>
-                <tbody id="projects-tbody"></tbody>
-              </table>
-            </div>
+            <div id="projects-table" class="table-wrap"></div>
           </section>
         </div>
 
-        <section class="panel table-panel" aria-label="Tools and sessions">
-          <div class="panel-header">
-            <div class="tab-group" role="tablist" aria-label="Detail view">
-              <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-tab="tools">
-                Tools
-              </button>
-              <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="sessions">
+        <section aria-label="Tools and sessions">
+          <div class="section-head">
+            <div class="tabs" role="tablist" aria-label="Tools and sessions">
+              <button type="button" role="tab" id="tab-tools" aria-controls="detail-table" data-tab="tools">Tools</button>
+              <button type="button" role="tab" id="tab-sessions" aria-controls="detail-table" data-tab="sessions">
                 Recent sessions
               </button>
             </div>
-            <p class="panel-note" id="detail-summary-note"></p>
+            <p id="detail-note" class="quiet"></p>
           </div>
-
-          <div id="tools-view" class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Tool</th>
-                  <th class="num">Leaf calls</th>
-                  <th class="num">Nested</th>
-                  <th class="num">Errors</th>
-                  <th class="num">Blocked</th>
-                  <th class="num">Avg duration</th>
-                </tr>
-              </thead>
-              <tbody id="tools-tbody"></tbody>
-            </table>
-          </div>
-
-          <div id="sessions-view" class="table-wrap" hidden>
-            <table>
-              <thead>
-                <tr>
-                  <th>Project / Session</th>
-                  <th>Agent / Mode</th>
-                  <th class="num">Prompts</th>
-                  <th class="num">Tokens</th>
-                  <th class="num">Hours</th>
-                  <th class="num">Cost</th>
-                  <th class="num">Started</th>
-                </tr>
-              </thead>
-              <tbody id="sessions-tbody"></tbody>
-            </table>
-          </div>
+          <div id="detail-table" class="table-wrap" role="tabpanel"></div>
         </section>
       </main>
     </div>
