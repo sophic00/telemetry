@@ -456,6 +456,13 @@ describe("Telemetry Worker & D1 (Rollups v2)", () => {
     expect(dash1.summary.availableAgents.sort()).toEqual(["antigravity", "claude-code", "opencode", "pi"]);
     expect(dash1.summary.availableProjects.sort()).toEqual(["beta", "telemetry"]);
 
+    // The chart's per-agent split must add up to the headline totals.
+    const daily = dash1.dailyByAgent as Array<Record<string, number | string>>;
+    expect(new Set(daily.map((d) => d.localDate))).toEqual(new Set([today]));
+    for (const key of ["prompts", "totalTokens", "costTotal", "activeMs", "toolLeafCalls"]) {
+      expect(daily.reduce((acc, d) => acc + Number(d[key]), 0)).toBeCloseTo(dash1.summary.totals[key], 6);
+    }
+
     const telemetryProj = dash1.projects.find((p: any) => p.name === "telemetry");
     expect(telemetryProj.machineCount).toBe(2);
     expect(telemetryProj.sessions).toBe(3);

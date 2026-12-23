@@ -140,6 +140,16 @@ interface ToolAggRow {
   durationCount: number;
 }
 
+interface DailyAgentPoint {
+  localDate: string;
+  agent: string;
+  prompts: number;
+  totalTokens: number;
+  costTotal: number;
+  activeMs: number;
+  toolLeafCalls: number;
+}
+
 function buildSummaryFromDaily(
   filter: StatsFilter,
   dailyRows: DailyAggRow[],
@@ -809,6 +819,32 @@ export async function getDashboard(db: D1Database, filter: StatsFilter) {
     }
   }
 
+  const dailyAgentMap = new Map<string, DailyAgentPoint>();
+  for (const r of dailyRes.results) {
+    const key = `${r.localDate}\0${r.agent}`;
+    let point = dailyAgentMap.get(key);
+    if (!point) {
+      point = {
+        localDate: r.localDate,
+        agent: r.agent,
+        prompts: 0,
+        totalTokens: 0,
+        costTotal: 0,
+        activeMs: 0,
+        toolLeafCalls: 0,
+      };
+      dailyAgentMap.set(key, point);
+    }
+    point.prompts += r.prompts;
+    point.totalTokens += r.totalTokens;
+    point.costTotal += r.costTotal;
+    point.activeMs += r.activeMs;
+    point.toolLeafCalls += r.toolLeafCalls;
+  }
+  const dailyByAgent = Array.from(dailyAgentMap.values()).sort(
+    (a, b) => a.localDate.localeCompare(b.localDate) || a.agent.localeCompare(b.agent),
+  );
+
   const availableProjects = Array.from(availableProjectSet).sort((a, b) => a.localeCompare(b));
   const availableAgents = Array.from(availableAgentSet).sort((a, b) => a.localeCompare(b));
 
@@ -827,5 +863,5 @@ export async function getDashboard(db: D1Database, filter: StatsFilter) {
     (a, b) => b.costTotal - a.costTotal || b.activeMs - a.activeMs || a.name.localeCompare(b.name),
   );
 
-  return { filter, summary, agents, projects, models, tools };
+  return { filter, summary, dailyByAgent, agents, projects, models, tools };
 }

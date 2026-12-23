@@ -44,7 +44,7 @@ async function cachedStatsJson(
     `&end=${encodeURIComponent(filter.endDate ?? "")}` +
     `&project=${encodeURIComponent(filter.project ?? "")}` +
     `&agent=${encodeURIComponent(filter.agent ?? "")}` +
-    `${extraKey}&v=${version}`;
+    `${extraKey}&schema=2&v=${version}`;
   const cacheReq = new Request(cacheUrl, { method: "GET" });
 
   try {

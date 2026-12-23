@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fmtTokens } from "../public/format.js";
+import { fmtCost, fmtDay, fmtDuration, fmtHours, fmtTokens } from "../public/format.js";
 
 describe("fmtTokens (browser)", () => {
   it("formats basic values across raw, k, and M ranges", () => {
@@ -53,5 +53,35 @@ describe("fmtTokens (browser)", () => {
     expect(fmtTokens(100_000)).toBe("100k");
     expect(fmtTokens(100_000_000)).toBe("100M");
     expect(fmtTokens(100_000_000_000)).toBe("100B");
+  });
+});
+
+describe("dashboard formatters", () => {
+  it("formats cost with separators and no false precision", () => {
+    expect(fmtCost(0)).toBe("$0");
+    expect(fmtCost(0.0018)).toBe("<$0.01");
+    expect(fmtCost(0.088)).toBe("$0.09");
+    expect(fmtCost(1335.5768)).toBe("$1,335.58");
+  });
+
+  it("formats active time in minutes, then hours", () => {
+    expect(fmtHours(0)).toBe("0");
+    expect(fmtHours(20_000)).toBe("<1m");
+    expect(fmtHours(42 * 60_000)).toBe("42m");
+    expect(fmtHours(3_600_000)).toBe("1.0h");
+    expect(fmtHours(859_278_689)).toBe("238.7h");
+  });
+
+  it("scales tool durations and marks missing ones", () => {
+    expect(fmtDuration(null)).toBe("–");
+    expect(fmtDuration(17.9)).toBe("18ms");
+    expect(fmtDuration(999.6)).toBe("1.0s");
+    expect(fmtDuration(12_111)).toBe("12.1s");
+    expect(fmtDuration(59_990)).toBe("1.0m");
+  });
+
+  it("formats calendar days without timezone drift", () => {
+    expect(fmtDay("2026-12-09")).toBe("Dec 9");
+    expect(fmtDay("2026-12-09", { weekday: true })).toBe("Wed, Dec 9");
   });
 });
