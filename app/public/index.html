@@ -33,6 +33,10 @@
               <button type="button" data-range="7d">7 days</button>
               <button type="button" data-range="30d">30 days</button>
               <button type="button" data-range="all">All time</button>
+              <span class="day-picker">
+                <button type="button" id="day-btn" aria-haspopup="dialog">Pick a day</button>
+                <input type="date" id="day-input" tabindex="-1" aria-hidden="true" />
+              </span>
             </div>
             <select id="agent-filter" class="control" aria-label="Agent">
               <option value="all">All agents</option>

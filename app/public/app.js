@@ -65,6 +65,8 @@ const EMPTY_TOOLS = { rows: [], totals: { totalCalls: 0, leafCalls: 0, nestedCal
 
 const state = {
   range: "30d",
+  /** ISO date, used when range is "day". */
+  day: null,
   agent: "all",
   project: "all",
   metric: "costTotal",
@@ -157,8 +159,10 @@ function localToday() {
 }
 
 function queryString() {
-  const params = new URLSearchParams({ range: state.range });
-  if (state.range !== "all") params.set("endDate", localToday());
+  // The API's "today" range is any single day: the one given as endDate.
+  const isDay = state.range === "day";
+  const params = new URLSearchParams({ range: isDay ? "today" : state.range });
+  if (state.range !== "all") params.set("endDate", isDay ? state.day : localToday());
   if (state.agent !== "all") params.set("agent", state.agent);
   if (state.project !== "all") params.set("project", state.project);
   return params.toString();
@@ -238,6 +242,11 @@ function setFilter(changes) {
   void loadAll();
 }
 
+function selectDay(day) {
+  if (day === localToday()) setFilter({ range: "today" });
+  else setFilter({ range: "day", day });
+}
+
 /* Header */
 
 function lastEventText(ms) {
@@ -273,6 +282,13 @@ function renderFilters() {
   document.querySelectorAll("[data-range]").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.range === state.range));
   });
+  const isDay = state.range === "day";
+  const year = state.day?.slice(0, 4);
+  $("day-btn").setAttribute("aria-pressed", String(isDay));
+  $("day-btn").textContent = !isDay
+    ? "Pick a day"
+    : fmtDay(state.day) + (year === localToday().slice(0, 4) ? "" : `, ${year}`);
+  $("day-btn").title = isDay ? "Pick another day" : "";
   const { availableAgents = [], availableProjects = [] } = state.summary ?? {};
   fillSelect($("agent-filter"), "All agents", inAgentOrder(availableAgents), (a) => agentInfo(a).label, state.agent);
   fillSelect($("project-filter"), "All projects", availableProjects, (p) => p, state.project);
@@ -466,6 +482,7 @@ function renderChart(metric, agents, columns) {
   const tooltip = h("div", { class: "tooltip", hidden: true });
   const live = h("div", { class: "sr-only", "aria-live": "polite" });
   let active = -1;
+  const canOpenDay = columns[0].start === columns[0].end && columns.at(-1).start === columns.at(-1).end;
 
   const hide = () => {
     groups[active]?.classList.remove("active");
@@ -490,6 +507,7 @@ function renderChart(metric, agents, columns) {
           h("strong", {}, metric.format(valueOf(columns[i], a))),
         ),
       ),
+      canOpenDay && parts.length > 0 ? h("div", { class: "tooltip-hint" }, "Click to open this day") : "",
     );
     tooltip.hidden = false;
     const center = pad.left + (i + 0.5) * slot;
@@ -510,15 +528,20 @@ function renderChart(metric, agents, columns) {
     {
       viewBox: `0 0 ${width} ${height}`,
       height,
+      class: canOpenDay ? "clickable" : null,
       tabindex: 0,
       role: "img",
-      "aria-label": `${$("chart-title").textContent}. Highest: ${columnLabel(columns[peak])}, ${metric.format(sums[peak])}. Use the left and right arrow keys to read each column.`,
+      "aria-label": `${$("chart-title").textContent}. Highest: ${columnLabel(columns[peak])}, ${metric.format(sums[peak])}. Use the left and right arrow keys to read each column${canOpenDay ? ", and Enter to open that day" : ""}.`,
       onpointermove: (e) => {
         const x = ((e.clientX - plot.getBoundingClientRect().left) / plot.clientWidth) * width - pad.left;
         if (x < 0) hide();
         else show(Math.min(columns.length - 1, Math.floor(x / slot)));
       },
       onpointerleave: hide,
+      // On touch, a tap reads the column instead of leaving the chart.
+      onclick: (e) => {
+        if (canOpenDay && active !== -1 && e.pointerType !== "touch") selectDay(columns[active].end);
+      },
       onblur: hide,
       onkeydown: (e) => {
         const last = columns.length - 1;
@@ -532,7 +555,8 @@ function renderChart(metric, agents, columns) {
         if (next !== undefined) {
           e.preventDefault();
           show(next, true);
-        } else if (e.key === "Escape") hide();
+        } else if (e.key === "Enter" && canOpenDay && active !== -1) selectDay(columns[active].end);
+        else if (e.key === "Escape") hide();
       },
     },
     grid,
@@ -862,6 +886,18 @@ function selectTab(tab) {
 
 document.querySelectorAll("[data-range]").forEach((btn) => {
   btn.addEventListener("click", () => setFilter({ range: btn.dataset.range }));
+});
+
+$("day-btn").addEventListener("click", () => {
+  const input = $("day-input");
+  input.max = localToday();
+  input.value = state.range === "day" ? state.day : "";
+  input.showPicker();
+});
+
+$("day-input").addEventListener("change", (e) => {
+  if (e.target.value) selectDay(e.target.value);
+  else if (state.range === "day") setFilter({ range: "30d" });
 });
 
 document.querySelectorAll("[data-tab]").forEach((btn) => {
