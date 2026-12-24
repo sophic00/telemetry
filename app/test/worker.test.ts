@@ -7,6 +7,10 @@ const AUTH_HEADERS = {
   "Content-Type": "application/json",
 };
 
+const DASH_HEADERS = {
+  Authorization: "Bearer test-dashboard-token",
+};
+
 function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -17,11 +21,41 @@ describe("Telemetry Worker & D1 (Rollups v2)", () => {
     await applyD1Migrations(env.DB, migrations);
   });
 
-  it("serves /api/health", async () => {
+  it("serves /api/health with security headers", async () => {
     const res = await SELF.fetch("https://example.com/api/health");
     expect(res.status).toBe(200);
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(res.headers.get("X-Robots-Tag")).toBe("noindex");
+    expect(res.headers.get("Vary")).toBe("Authorization");
     const body = await res.json();
     expect(body).toEqual({ ok: true, service: "telemetry" });
+  });
+
+  it("fails closed when DASHBOARD_TOKEN is unset and rejects unauthenticated stats reads", async () => {
+    const { checkDashboardAccess } = await import("../src/auth.ts");
+    const unconfigured = await checkDashboardAccess(
+      new Request("https://example.com/api/stats/summary"),
+      undefined,
+    );
+    expect(unconfigured?.status).toBe(503);
+    expect(unconfigured?.headers.get("Cache-Control")).toBe("no-store");
+
+    const unauth = await SELF.fetch("https://example.com/api/stats/summary");
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("Cache-Control")).toBe("no-store");
+    expect(unauth.headers.get("Vary")).toBe("Authorization");
+  });
+
+  it("rejects multi-byte UTF-8 ingest bodies exceeding 2 MB with 413", async () => {
+    const oversized = "é".repeat(1_200_000); // ~2.4 MB UTF-8, < 2M UTF-16 code units
+    const res = await SELF.fetch("https://example.com/api/ingest", {
+      method: "POST",
+      headers: AUTH_HEADERS,
+      body: oversized,
+    });
+    expect(res.status).toBe(413);
   });
 
   it("rejects unauthorized and non-v2 /api/ingest requests", async () => {
@@ -405,7 +439,9 @@ describe("Telemetry Worker & D1 (Rollups v2)", () => {
     expect(verAfterReplay).toBe(verAfterFirst);
 
     // First dashboard request is MISS; second is HIT with identical data.
-    const dashRes1 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`);
+    const dashRes1 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`, {
+      headers: DASH_HEADERS,
+    });
     expect(dashRes1.status).toBe(200);
     expect(dashRes1.headers.get("X-Cache")).toBe("MISS");
     const dash1 = (await dashRes1.json()) as any;
@@ -433,7 +469,9 @@ describe("Telemetry Worker & D1 (Rollups v2)", () => {
     expect(sonnet.calls).toBe(2);
     expect(sonnet.thinkingBreakdown.length).toBe(2);
 
-    const dashRes2 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`);
+    const dashRes2 = await SELF.fetch(`https://example.com/api/stats/dashboard?range=today&endDate=${today}`, {
+      headers: DASH_HEADERS,
+    });
     expect(dashRes2.status).toBe(200);
     expect(dashRes2.headers.get("X-Cache")).toBe("HIT");
     expect(await dashRes2.json()).toEqual(dash1);
@@ -482,40 +520,54 @@ describe("Telemetry Worker & D1 (Rollups v2)", () => {
     expect(staleRes.status).toBe(200);
 
     // Cache must now MISS due to bumped data_version, and yesterday's cleared rows must be gone.
-    const allRes = await SELF.fetch(`https://example.com/api/stats/dashboard?range=all`);
+    const allRes = await SELF.fetch(`https://example.com/api/stats/dashboard?range=all`, {
+      headers: DASH_HEADERS,
+    });
     expect(allRes.headers.get("X-Cache")).toBe("MISS");
     const allBody = (await allRes.json()) as any;
     expect(allBody.summary.totals.prompts).toBe(4);
 
     // Verify all individual /api/stats/* endpoints agree and respect filters.
     const ccSummary = (await (
-      await SELF.fetch(`https://example.com/api/stats/summary?range=today&endDate=${today}&agent=claude-code`)
+      await SELF.fetch(`https://example.com/api/stats/summary?range=today&endDate=${today}&agent=claude-code`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(ccSummary.totals.prompts).toBe(2);
     expect(ccSummary.totals.totalTokens).toBe(1_500);
 
     const ccAgents = (await (
-      await SELF.fetch(`https://example.com/api/stats/agents?range=today&endDate=${today}&agent=claude-code`)
+      await SELF.fetch(`https://example.com/api/stats/agents?range=today&endDate=${today}&agent=claude-code`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(ccAgents.agents.map((a: any) => a.agent)).toEqual(["claude-code"]);
 
     const ccProjects = (await (
-      await SELF.fetch(`https://example.com/api/stats/projects?range=today&endDate=${today}&agent=claude-code`)
+      await SELF.fetch(`https://example.com/api/stats/projects?range=today&endDate=${today}&agent=claude-code`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(ccProjects.projects.map((p: any) => p.name)).toEqual(["beta"]);
 
     const ccModels = (await (
-      await SELF.fetch(`https://example.com/api/stats/models?range=today&endDate=${today}&agent=claude-code`)
+      await SELF.fetch(`https://example.com/api/stats/models?range=today&endDate=${today}&agent=claude-code`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(ccModels.models.map((m: any) => m.modelId)).toEqual(["claude-opus-5-5"]);
 
     const ccTools = (await (
-      await SELF.fetch(`https://example.com/api/stats/tools?range=today&endDate=${today}&agent=claude-code`)
+      await SELF.fetch(`https://example.com/api/stats/tools?range=today&endDate=${today}&agent=claude-code`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(ccTools.rows.map((r: any) => r.toolName)).toEqual(["Bash"]);
 
     const sessionsBody = (await (
-      await SELF.fetch(`https://example.com/api/stats/sessions?range=today&endDate=${today}&agent=pi`)
+      await SELF.fetch(`https://example.com/api/stats/sessions?range=today&endDate=${today}&agent=pi`, {
+        headers: DASH_HEADERS,
+      })
     ).json()) as any;
     expect(sessionsBody.sessions.length).toBe(1);
     expect(sessionsBody.sessions[0].sessionName).toBe("Initial build");

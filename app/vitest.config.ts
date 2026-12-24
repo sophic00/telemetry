@@ -11,6 +11,7 @@ export default defineConfig(async () => {
           bindings: {
             TEST_MIGRATIONS: migrations,
             INGEST_TOKEN: "test-ingest-token",
+            DASHBOARD_TOKEN: "test-dashboard-token",
           },
         },
       }),

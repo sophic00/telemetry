@@ -4,11 +4,15 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-14",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "placement": { "mode": "smart" },
   "secrets": {
-    "required": ["INGEST_TOKEN"]
+    "required": ["INGEST_TOKEN", "DASHBOARD_TOKEN"]
   },
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
     "logs": { "enabled": true, "head_sampling_rate": 1 },
     "traces": { "enabled": true, "head_sampling_rate": 0.1 }
   },

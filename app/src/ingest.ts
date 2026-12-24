@@ -57,22 +57,56 @@ function asArray(val: unknown, name: string): unknown[] {
 
 class ValidationError extends Error {}
 
-export async function handleIngest(request: Request, db: D1Database): Promise<Response> {
-  const contentLength = Number(request.headers.get("Content-Length") ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    return Response.json({ ok: false, error: "Payload exceeds 2 MB limit" }, { status: 413 });
+async function readBodyText(
+  request: Request,
+  maxBytes: number,
+): Promise<{ text: string } | { error: 400 | 413 }> {
+  const cl = request.headers.get("Content-Length");
+  if (cl !== null && /^\d+$/.test(cl.trim()) && Number(cl) > maxBytes) {
+    return { error: 413 };
   }
+  if (!request.body) return { text: "" };
 
-  let rawText: string;
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    rawText = await request.text();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { error: 413 };
+      }
+      chunks.push(value);
+    }
   } catch {
-    return Response.json({ ok: false, error: "Failed to read request body" }, { status: 400 });
+    return { error: 400 };
   }
 
-  if (rawText.length > MAX_BODY_BYTES) {
-    return Response.json({ ok: false, error: "Payload exceeds 2 MB limit" }, { status: 413 });
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes) };
+  } catch {
+    return { error: 400 };
+  }
+}
+
+export async function handleIngest(request: Request, db: D1Database): Promise<Response> {
+  const read = await readBodyText(request, MAX_BODY_BYTES);
+  if ("error" in read) {
+    return Response.json(
+      { ok: false, error: read.error === 413 ? "Payload exceeds 2 MB limit" : "Failed to read request body" },
+      { status: read.error },
+    );
+  }
+  const rawText = read.text;
 
   let parsed: unknown;
   try {

@@ -1,5 +1,3 @@
 # Local development secrets for `wrangler dev` (never commit `.dev.vars`)
 INGEST_TOKEN=dev-ingest-token
-# Optional on the deployed Worker (`wrangler secret put DASHBOARD_TOKEN`);
-# ignored in `.dev.vars` while `secrets.required` is set in `wrangler.jsonc`.
-# DASHBOARD_TOKEN=
+DASHBOARD_TOKEN=dev-dashboard-token

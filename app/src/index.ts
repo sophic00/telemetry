@@ -1,4 +1,4 @@
-import { checkDashboardAccess, requireBearerToken } from "./auth.ts";
+import { API_SECURITY_HEADERS, checkDashboardAccess, requireBearerToken } from "./auth.ts";
 import { handleIngest } from "./ingest.ts";
 import {
   getAgents,
@@ -14,6 +14,19 @@ import {
 } from "./stats.ts";
 
 const D1_LIMIT_ERROR_RE = /free tier|exceeded.*limit|code:\s*7500/i;
+
+function withApiHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(API_SECURITY_HEADERS)) {
+    if (k === "Cache-Control" && headers.has("Cache-Control")) continue;
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 async function cachedStatsJson(
   env: Env,
@@ -38,14 +51,16 @@ async function cachedStatsJson(
     const hit = await caches.default.match(cacheReq);
     if (hit) {
       const body = await hit.text();
-      return new Response(body, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "private, max-age=15",
-          "X-Cache": "HIT",
-        },
-      });
+      return withApiHeaders(
+        new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "private, max-age=15",
+            "X-Cache": "HIT",
+          },
+        }),
+      );
     }
   } catch {
     // Proceed without cache if Cache API is unavailable.
@@ -66,14 +81,16 @@ async function cachedStatsJson(
   } catch {
   }
 
-  return new Response(json, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "private, max-age=15",
-      "X-Cache": "MISS",
-    },
-  });
+  return withApiHeaders(
+    new Response(json, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "private, max-age=15",
+        "X-Cache": "MISS",
+      },
+    }),
+  );
 }
 
 export default {
@@ -83,12 +100,12 @@ export default {
 
     try {
       if (pathname === "/api/health" && request.method === "GET") {
-        return Response.json({ ok: true, service: "telemetry" });
+        return withApiHeaders(Response.json({ ok: true, service: "telemetry" }));
       }
 
       if (pathname === "/api/ingest") {
         if (request.method !== "POST") {
-          return Response.json({ ok: false, error: "Method not allowed" }, { status: 405 });
+          return withApiHeaders(Response.json({ ok: false, error: "Method not allowed" }, { status: 405 }));
         }
         const authErr = await requireBearerToken(request, env.INGEST_TOKEN);
         if (authErr) return authErr;
@@ -101,12 +118,12 @@ export default {
             path: pathname,
           }),
         );
-        return res;
+        return withApiHeaders(res);
       }
 
       if (pathname.startsWith("/api/stats/")) {
         if (request.method !== "GET") {
-          return Response.json({ ok: false, error: "Method not allowed" }, { status: 405 });
+          return withApiHeaders(Response.json({ ok: false, error: "Method not allowed" }, { status: 405 }));
         }
         const dashboardToken = Reflect.get(env, "DASHBOARD_TOKEN");
         const dashAuthErr = await checkDashboardAccess(
@@ -155,7 +172,7 @@ export default {
             sessions: await getSessions(env.DB, filter, limit),
           }));
         }
-        return Response.json({ ok: false, error: "Not found" }, { status: 404 });
+        return withApiHeaders(Response.json({ ok: false, error: "Not found" }, { status: 404 }));
       }
 
       return env.ASSETS.fetch(request);
@@ -170,12 +187,14 @@ export default {
         }),
       );
       if (D1_LIMIT_ERROR_RE.test(msg)) {
-        return Response.json(
-          { ok: false, error: "D1 daily limit exceeded" },
-          { status: 429, headers: { "Retry-After": "1800" } },
+        return withApiHeaders(
+          Response.json(
+            { ok: false, error: "D1 daily limit exceeded" },
+            { status: 429, headers: { "Retry-After": "1800" } },
+          ),
         );
       }
-      return Response.json({ ok: false, error: "Internal server error" }, { status: 500 });
+      return withApiHeaders(Response.json({ ok: false, error: "Internal server error" }, { status: 500 }));
     }
   },
 } satisfies ExportedHandler<Env>;
