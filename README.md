@@ -1,13 +1,13 @@
 # Agent Telemetry
 
-Local-first usage tracking for **Pi**, **Claude Code**, **Antigravity**, and **OpenCode**, with automatic sync to **Cloudflare D1** (managed SQLite) and a **Cloudflare Workers** stats dashboard.
+Local-first usage tracking for **Pi**, **Claude Code**, **Antigravity**, **OpenCode**, and **Hermes Agent**, with automatic sync to **Cloudflare D1** (managed SQLite) and a **Cloudflare Workers** stats dashboard.
 
 ## Repo Layout
 
 - `core/` — Shared zero-dependency library (`node:sqlite` WAL DB, v3 schema & dirty-entity rollup syncer, config resolution, Git project grouping, midnight run splitting, model normalization, JSONL reader, and local query helpers).
 - `extension/` — Pi extension (`~/.pi/agent/extensions/telemetry` symlink, `/telemetry` command, background Cloudflare rollup sync) consuming `core/`.
-- `cli/` — `agent-telemetry` CLI (`hook`, `import`, `reprice`, `sync`, `stats`, `install`) powering Claude Code, Antigravity, and OpenCode.
-- `adapters/` — Static plugin/hook definitions for Antigravity (`plugin.json`, `hooks.json`), OpenCode (`telemetry.js`), and Claude Code (`hooks.example.json`).
+- `cli/` — `agent-telemetry` CLI (`hook`, `import`, `reprice`, `sync`, `stats`, `install`) powering Claude Code, Antigravity, OpenCode, and Hermes Agent.
+- `adapters/` — Static plugin/hook definitions for Antigravity (`plugin.json`, `hooks.json`), OpenCode (`telemetry.js`), Claude Code (`hooks.example.json`), and Hermes Agent (`hermes/plugin.yaml`, `hermes/__init__.py`).
 - `app/` — Cloudflare Worker (`POST /api/ingest` v2 rollups, `GET /api/stats/dashboard` + cached `/api/stats/*`), D1 migrations (`0001_initial.sql`, `0002_add_agent.sql`, `0003_rollups.sql`), and static web dashboard (`app/public/`).
 
 ## Quick Setup
@@ -22,12 +22,20 @@ ln -s /home/vaibhav/work/telemetry/extension ~/.pi/agent/extensions/telemetry
 
 Inside Pi: `/telemetry [today|week|month|agents|projects|models|tools|status|sync]`.
 
-### 2. Claude Code, Antigravity, and OpenCode
+### 2. Claude Code, Antigravity, OpenCode, and Hermes Agent
 
-Run the idempotent installer to wire up `~/.local/bin/agent-telemetry`, Claude Code hooks in `~/.claude/settings.json`, the Antigravity plugin symlink (`~/.gemini/config/plugins/telemetry`), and the OpenCode v2 plugin (`~/.config/opencode/plugins/telemetry.js`):
+Run the idempotent installer to wire up `~/.local/bin/agent-telemetry`, Claude Code hooks in `~/.claude/settings.json`, the Antigravity plugin symlink (`~/.gemini/config/plugins/telemetry`), the OpenCode v2 plugin (`~/.config/opencode/plugins/telemetry.js`), and the Hermes Agent plugin (`~/.hermes/plugins/agent-telemetry`, enabled via `hermes plugins enable`):
 
 ```bash
 /home/vaibhav/work/telemetry/cli/bin/agent-telemetry install --all
+# or just Hermes Agent:
+/home/vaibhav/work/telemetry/cli/bin/agent-telemetry install --hermes
+```
+
+The Hermes plugin runs `agent-telemetry import hermes --sync --background` after session lifecycle events, reading `$HERMES_HOME/state.db` (default `~/.hermes/state.db`). Backfill existing Hermes sessions manually with:
+
+```bash
+/home/vaibhav/work/telemetry/cli/bin/agent-telemetry import hermes --sync
 ```
 
 Common CLI commands:
@@ -35,6 +43,7 @@ Common CLI commands:
 ```bash
 agent-telemetry stats today
 agent-telemetry stats agents
+agent-telemetry import hermes --sync
 agent-telemetry import all --dry-run
 agent-telemetry import all --sync
 agent-telemetry reprice --dry-run
