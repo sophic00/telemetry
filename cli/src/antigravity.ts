@@ -568,8 +568,42 @@ export async function syncAntigravityTranscript(
   return stats;
 }
 
-function defaultAntigravityRoot(): string {
-  return join(homedir(), ".gemini", "antigravity");
+function antigravityDataDirs(): string[] {
+  return [
+    join(homedir(), ".gemini", "antigravity-cli"),
+    join(homedir(), ".gemini", "antigravity"),
+  ];
+}
+
+function transcriptDataRoot(transcriptPath: string): string | null {
+  const logsDir = dirname(resolve(transcriptPath));
+  const systemDir = dirname(logsDir);
+  const convDir = dirname(systemDir);
+  const brainDir = dirname(convDir);
+  if (
+    basename(logsDir) !== "logs" ||
+    basename(systemDir) !== ".system_generated" ||
+    basename(brainDir) !== "brain"
+  ) {
+    return null;
+  }
+  return dirname(brainDir);
+}
+
+function resolveSummariesDbPath(payload: Record<string, unknown>, explicit?: string): string {
+  if (explicit) return explicit;
+  const transcriptPath = typeof payload.transcriptPath === "string" ? payload.transcriptPath.trim() : "";
+  if (transcriptPath) {
+    const root = transcriptDataRoot(transcriptPath);
+    if (root) return join(root, "conversation_summaries.db");
+  }
+  const dirs = antigravityDataDirs();
+  for (const dir of dirs) {
+    const candidate = join(dir, "conversation_summaries.db");
+    if (existsSync(candidate)) return candidate;
+  }
+  const existing = dirs.find((dir) => existsSync(dir));
+  return join(existing ?? dirs[0], "conversation_summaries.db");
 }
 
 function resolveAntigravityCwd(payload: Record<string, unknown>, meta?: AntigravitySummaryMeta): string {
@@ -591,7 +625,7 @@ function ensureAgSession(
   conversationId: string,
   payload: Record<string, unknown>,
   nowMs: number,
-  summariesDbPath = join(defaultAntigravityRoot(), "conversation_summaries.db"),
+  summariesDbPath: string,
 ): { sessionId: string; meta: AntigravitySummaryMeta | undefined; cwd: string } {
   const summaries = loadAntigravitySummaries(summariesDbPath);
   const meta = summaries.get(conversationId);
@@ -657,7 +691,7 @@ export async function handleAntigravityHook(
   }
 
   const runKey = `ag:run:${conversationId}`;
-  const summariesDbPath = opts.summariesDbPath ?? join(defaultAntigravityRoot(), "conversation_summaries.db");
+  const summariesDbPath = resolveSummariesDbPath(payload, opts.summariesDbPath);
 
   switch (eventName) {
     case "SessionStart": {
@@ -829,24 +863,20 @@ export async function handleAntigravityHook(
   }
 }
 
-export async function importAntigravitySessions(
+async function importAntigravityRoot(
   db: TelemetryDb | null,
   cfg: TelemetryConfig,
-  opts: {
-    antigravityDir?: string;
-    dryRun?: boolean;
-    force?: boolean;
-  } = {},
-): Promise<AntigravityStats> {
-  const rootDir = opts.antigravityDir ?? defaultAntigravityRoot();
+  rootDir: string,
+  opts: { dryRun?: boolean; force?: boolean },
+  stats: AntigravityStats,
+  projectCache: Map<string, ResolvedProject>,
+  pricing: PricingCatalog,
+): Promise<void> {
   const brainDir = join(rootDir, "brain");
   const summariesDbPath = join(rootDir, "conversation_summaries.db");
-  const stats = makeEmptyStats();
-  if (!existsSync(brainDir)) return stats;
+  if (!existsSync(brainDir)) return;
 
   const summaries = loadAntigravitySummaries(summariesDbPath);
-  const projectCache = new Map<string, ResolvedProject>();
-  const pricing = loadPricingCatalog(cfg);
 
   const entries = readdirSync(brainDir, { withFileTypes: true });
   const candidates: Array<{ convId: string; txPath: string; firstTs: number }> = [];
@@ -902,6 +932,28 @@ export async function importAntigravitySessions(
     } catch (err) {
       stats.errors.push(`${txPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+}
+
+export async function importAntigravitySessions(
+  db: TelemetryDb | null,
+  cfg: TelemetryConfig,
+  opts: {
+    antigravityDir?: string;
+    dryRun?: boolean;
+    force?: boolean;
+  } = {},
+): Promise<AntigravityStats> {
+  const stats = makeEmptyStats();
+  const rootDirs = opts.antigravityDir
+    ? [opts.antigravityDir]
+    : antigravityDataDirs().filter((dir) => existsSync(join(dir, "brain")));
+  if (rootDirs.length === 0) return stats;
+
+  const projectCache = new Map<string, ResolvedProject>();
+  const pricing = loadPricingCatalog(cfg);
+  for (const rootDir of rootDirs) {
+    await importAntigravityRoot(db, cfg, rootDir, opts, stats, projectCache, pricing);
   }
   return stats;
 }

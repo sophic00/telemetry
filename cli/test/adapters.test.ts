@@ -635,6 +635,150 @@ describe("Multi-Agent Adapters", () => {
     }
   });
 
+  it("discovers the Antigravity CLI data root for backfill and hook summaries", async () => {
+    const dir = makeTempDir();
+    const prevHome = process.env.HOME;
+    try {
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const fakeHome = join(dir, "home");
+      const cliRoot = join(fakeHome, ".gemini", "antigravity-cli");
+      const projDir = join(dir, "cli-proj");
+      const logsDir = join(cliRoot, "brain", "conv-cli", ".system_generated", "logs");
+      mkdirSync(projDir, { recursive: true });
+      mkdirSync(logsDir, { recursive: true });
+
+      const summariesPath = join(cliRoot, "conversation_summaries.db");
+      const sumDb = new DatabaseSync(summariesPath);
+      sumDb.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT "",
+          workspace_uris TEXT NOT NULL DEFAULT "[]",
+          parent_conversation_id TEXT NOT NULL DEFAULT "",
+          app_data_dir TEXT NOT NULL DEFAULT ""
+        );
+        CREATE TABLE conversation_parents (
+          conversation_id TEXT PRIMARY KEY,
+          parent_id TEXT NOT NULL
+        );
+      `);
+      sumDb
+        .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)")
+        .run("conv-cli", "Antigravity CLI chat", JSON.stringify([`file://${projDir}`]), "", "antigravity-cli");
+
+      const t0 = new Date(2026, 11, 21, 9, 0, 0, 0).getTime();
+      writeJsonl(join(logsDir, "transcript.jsonl"), [
+        { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Hello CLI", created_at: new Date(t0).toISOString() },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          model: "gemini-helium-xhigh",
+          input_tokens: 1000,
+          output_tokens: 100,
+          cache_read_tokens: 200,
+          tool_calls: [{ name: "run_command", args: {} }],
+          created_at: new Date(t0 + 1_000).toISOString(),
+        },
+      ]);
+
+      process.env.HOME = fakeHome;
+      const imported = await importAntigravitySessions(db, cfg);
+      process.env.HOME = prevHome;
+      assert.deepEqual(imported.errors, []);
+      assert.equal(imported.sessionsImported, 1);
+      assert.equal(imported.promptsInserted, 1);
+      assert.equal(imported.llmCallsInserted, 1);
+      assert.equal(imported.toolCallsInserted, 1);
+
+      const sess = db.db
+        .prepare("SELECT agent, session_name, project_id FROM sessions WHERE id = ?")
+        .get("ag:conv-cli") as { agent: string; session_name: string; project_id: string };
+      assert.equal(sess.agent, "antigravity");
+      assert.equal(sess.session_name, "Antigravity CLI chat");
+      assert.ok(sess.project_id);
+
+      const model = db.db
+        .prepare("SELECT provider, model_id, thinking_level, input_tokens, output_tokens, cache_read_tokens, cost_total, cost_from_provider FROM llm_calls WHERE id = ?")
+        .get("ag:llm:conv-cli:1") as {
+        provider: string;
+        model_id: string;
+        thinking_level: string;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cost_total: number;
+        cost_from_provider: number;
+      };
+      assert.equal(model.provider, "google");
+      assert.equal(model.model_id, "gemini-helium");
+      assert.equal(model.thinking_level, "xhigh");
+      assert.equal(model.input_tokens, 1000);
+      assert.equal(model.output_tokens, 100);
+      assert.equal(model.cache_read_tokens, 200);
+      assert.equal(model.cost_from_provider, 0);
+      assert.ok(Math.abs(model.cost_total - 0.002265) < 1e-9);
+
+      // Live hook path: derive the CLI summaries DB from transcriptPath without an explicit override.
+      const liveLogs = join(cliRoot, "brain", "conv-live-cli", ".system_generated", "logs");
+      mkdirSync(liveLogs, { recursive: true });
+      sumDb
+        .prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)")
+        .run("conv-live-cli", "Live CLI chat", JSON.stringify([`file://${projDir}`]), "", "antigravity-cli");
+      sumDb.close();
+      const liveTx = join(liveLogs, "transcript.jsonl");
+      writeJsonl(liveTx, [
+        { type: "USER_INPUT", step_index: 0, source: "USER_EXPLICIT", content: "Live prompt", created_at: new Date(t0 + 60_000).toISOString() },
+        {
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          model: "claude-sonnet-5-5-high",
+          input_tokens: 300,
+          output_tokens: 50,
+          cache_read_tokens: 0,
+          created_at: new Date(t0 + 61_000).toISOString(),
+        },
+      ]);
+
+      const started = await handleAntigravityHook(
+        "SessionStart",
+        { conversationId: "conv-live-cli", cwd: projDir, transcriptPath: liveTx },
+        db,
+        cfg,
+        { nowMs: t0 + 60_000 },
+      );
+      assert.deepEqual(started.stdout, {});
+      const liveSess = db.db
+        .prepare("SELECT session_name FROM sessions WHERE id = ?")
+        .get("ag:conv-live-cli") as { session_name: string };
+      assert.equal(liveSess.session_name, "Live CLI chat");
+
+      const stopped = await handleAntigravityHook(
+        "Stop",
+        { conversationId: "conv-live-cli", cwd: projDir, transcriptPath: liveTx, terminationReason: "NO_TOOL_CALL" },
+        db,
+        cfg,
+        { nowMs: t0 + 62_000 },
+      );
+      assert.deepEqual(stopped.stdout, { decision: "allow" });
+      assert.equal(stopped.shouldBackgroundSync, true);
+      const liveModel = db.db
+        .prepare("SELECT provider, model_id, thinking_level FROM llm_calls WHERE id = ?")
+        .get("ag:llm:conv-live-cli:1") as { provider: string; model_id: string; thinking_level: string };
+      assert.equal(liveModel.provider, "anthropic");
+      assert.equal(liveModel.model_id, "claude-sonnet-5-5");
+      assert.equal(liveModel.thinking_level, "high");
+
+      db.close();
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("imports OpenCode SQLite DB read-only, adds reasoning into output_tokens, and advances cursor idempotently", async () => {
     const dir = makeTempDir();
     try {
