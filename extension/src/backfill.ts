@@ -7,6 +7,10 @@ import { loadConfig, resolveAgentDir } from "./config.ts";
 import { TelemetryDb, type LlmCallRow } from "./db.ts";
 import type { SessionHeader, Usage, UsageEntry, UserMessage } from "./pi-types.ts";
 import { resolveProject, type ResolvedProject } from "./project.ts";
+import {
+  normalizePiSessionId,
+  resolvePiParentSessionId,
+} from "./session-identity.ts";
 import { splitRunAcrossMidnights, toLocalDate } from "./time.ts";
 
 export interface BackfillOptions {
@@ -15,6 +19,8 @@ export interface BackfillOptions {
   sessionsDir: string;
   archiveDir?: string | null;
   dryRun?: boolean;
+  /** Rescan and incrementally import sessions previously created by backfill. */
+  refreshBackfilled?: boolean;
 }
 
 export interface BackfillStats {
@@ -23,6 +29,7 @@ export interface BackfillStats {
   skippedExistingSessions: number;
   skippedNonSessionJsonls: number;
   importedSessions: number;
+  refreshedSessions: number;
   forkedSessions: number;
   subagentSessions: number;
   dedupedForkEntries: number;
@@ -44,6 +51,7 @@ interface SessionCandidate {
     | { kind: "archive"; archivePath: string; memberPath: string };
   header: SessionHeader;
   startedAtMs: number;
+  sessionId: string;
   parentSessionId: string | null;
 }
 
@@ -63,8 +71,6 @@ interface InheritedSet {
   entryIds: Set<string>;
   responseIds: Set<string>;
 }
-
-const UUID_FILENAME_RE = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -315,28 +321,58 @@ function loadExistingSessionIds(dbPath: string): Set<string> {
   }
 }
 
+function loadBackfillOwnedSessionIds(db: TelemetryDb): Set<string> {
+  const rows = db.db
+    .prepare(
+      `SELECT s.id AS id
+       FROM sessions s
+       WHERE (
+         EXISTS (SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.id LIKE 'backfill:%')
+         OR EXISTS (SELECT 1 FROM llm_calls l WHERE l.session_id = s.id AND l.id LIKE 'backfill:%')
+       )
+       AND NOT EXISTS (SELECT 1 FROM prompts p WHERE p.session_id = s.id AND p.id NOT LIKE 'backfill:%')
+       AND NOT EXISTS (
+         SELECT 1 FROM llm_calls l
+         WHERE l.session_id = s.id AND l.source = 'assistant' AND l.id NOT LIKE 'backfill:%'
+       )`,
+    )
+    .all() as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+function countSessionRows(
+  db: TelemetryDb,
+  table: "prompts" | "llm_calls" | "tool_calls" | "telemetry_events" | "agent_runs",
+  sessionId: string,
+): number {
+  const row = db.db
+    .prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE session_id = ?`)
+    .get(sessionId) as { cnt: number };
+  return row.cnt;
+}
+
 function orderCandidatesParentsFirst(candidates: SessionCandidate[]): SessionCandidate[] {
   const byId = new Map<string, SessionCandidate>();
-  for (const c of candidates) byId.set(c.header.id, c);
+  for (const c of candidates) byId.set(c.sessionId, c);
 
   const visited = new Set<string>();
   const visiting = new Set<string>();
   const ordered: SessionCandidate[] = [];
 
   const visit = (c: SessionCandidate) => {
-    if (visited.has(c.header.id) || visiting.has(c.header.id)) return;
-    visiting.add(c.header.id);
+    if (visited.has(c.sessionId) || visiting.has(c.sessionId)) return;
+    visiting.add(c.sessionId);
     if (c.parentSessionId) {
       const parent = byId.get(c.parentSessionId);
       if (parent) visit(parent);
     }
-    visiting.delete(c.header.id);
-    visited.add(c.header.id);
+    visiting.delete(c.sessionId);
+    visited.add(c.sessionId);
     ordered.push(c);
   };
 
   const sorted = [...candidates].sort(
-    (a, b) => a.startedAtMs - b.startedAtMs || a.header.id.localeCompare(b.header.id),
+    (a, b) => a.startedAtMs - b.startedAtMs || a.sessionId.localeCompare(b.sessionId),
   );
   for (const c of sorted) visit(c);
   return ordered;
@@ -396,6 +432,7 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
     skippedExistingSessions: 0,
     skippedNonSessionJsonls: 0,
     importedSessions: 0,
+    refreshedSessions: 0,
     forkedSessions: 0,
     subagentSessions: 0,
     dedupedForkEntries: 0,
@@ -412,8 +449,7 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
 
   const jsonlPaths = walkFiles(options.sessionsDir, (p) => p.endsWith(".jsonl")).sort();
   const candidates: SessionCandidate[] = [];
-  const filePathToSessionId = new Map<string, string>();
-  const seenSessionIds = new Set<string>();
+  const filePathToCandidate = new Map<string, SessionCandidate>();
 
   for (const filePath of jsonlPaths) {
     const first = await readFirstJsonLineFromSource({ kind: "file", path: filePath });
@@ -422,17 +458,17 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
       continue;
     }
     stats.sessionFilesFound += 1;
-    filePathToSessionId.set(resolve(filePath), first.id);
-    if (seenSessionIds.has(first.id)) continue;
-    seenSessionIds.add(first.id);
     const header = first as unknown as SessionHeader;
-    candidates.push({
+    const candidate: SessionCandidate = {
       key: filePath,
       source: { kind: "file", path: filePath },
       header,
       startedAtMs: parseTimestampMs(header.timestamp, 0),
+      sessionId: header.id,
       parentSessionId: null,
-    });
+    };
+    candidates.push(candidate);
+    filePathToCandidate.set(resolve(filePath), candidate);
   }
 
   if (options.archiveDir && existsSync(options.archiveDir)) {
@@ -448,14 +484,13 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
             continue;
           }
           stats.archivedFilesFound += 1;
-          if (seenSessionIds.has(first.id)) continue;
-          seenSessionIds.add(first.id);
           const header = first as unknown as SessionHeader;
           candidates.push({
             key: `${archivePath}:${memberPath}`,
             source: src,
             header,
             startedAtMs: parseTimestampMs(header.timestamp, 0),
+            sessionId: header.id,
             parentSessionId: null,
           });
         }
@@ -465,26 +500,56 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
     }
   }
 
-  // Resolve parentSession file paths -> parent session UUIDs.
-  const referencedParentIds = new Set<string>();
-  for (const c of candidates) {
-    const rawParent = c.header.parentSession;
-    if (typeof rawParent !== "string" || rawParent.trim().length === 0) continue;
-    const byExactPath = filePathToSessionId.get(resolve(rawParent));
-    if (byExactPath && byExactPath !== c.header.id) {
-      c.parentSessionId = byExactPath;
-    } else {
-      const uuidMatch = rawParent.match(UUID_FILENAME_RE);
-      if (uuidMatch && uuidMatch[1] !== c.header.id) {
-        c.parentSessionId = uuidMatch[1];
+  // Resolve parentSession paths -> effective parent ids, then derive canonical ids
+  // (namespacing duplicate short subagent run ids like `sa-1` under their parent).
+  const effectiveIdCache = new Map<SessionCandidate, string>();
+  const resolving = new Set<SessionCandidate>();
+  const resolveCandidateId = (candidate: SessionCandidate): string => {
+    const cached = effectiveIdCache.get(candidate);
+    if (cached) return cached;
+    if (resolving.has(candidate)) return candidate.header.id;
+    resolving.add(candidate);
+
+    let parentId: string | null = null;
+    const rawParent =
+      typeof candidate.header.parentSession === "string" ? candidate.header.parentSession.trim() : "";
+    if (rawParent) {
+      const parentCandidate =
+        candidate.source.kind === "file" ? filePathToCandidate.get(resolve(rawParent)) : undefined;
+      if (parentCandidate && parentCandidate !== candidate) {
+        parentId = resolveCandidateId(parentCandidate);
+      } else {
+        parentId = resolvePiParentSessionId(rawParent);
       }
+      if (parentId === candidate.header.id) parentId = null;
     }
+    candidate.parentSessionId = parentId;
+    const sessionId = normalizePiSessionId(candidate.header.id, parentId);
+    candidate.sessionId = sessionId;
+    effectiveIdCache.set(candidate, sessionId);
+    resolving.delete(candidate);
+    return sessionId;
+  };
+
+  for (const candidate of candidates) resolveCandidateId(candidate);
+
+  const uniqueCandidates: SessionCandidate[] = [];
+  const seenSessionIds = new Set<string>();
+  for (const candidate of candidates) {
+    if (seenSessionIds.has(candidate.sessionId)) continue;
+    seenSessionIds.add(candidate.sessionId);
+    uniqueCandidates.push(candidate);
+  }
+
+  const referencedParentIds = new Set<string>();
+  for (const c of uniqueCandidates) {
     if (c.parentSessionId) referencedParentIds.add(c.parentSessionId);
   }
 
-  const ordered = orderCandidatesParentsFirst(candidates);
+  const ordered = orderCandidatesParentsFirst(uniqueCandidates);
   const existingSessionIds = dryRun ? loadExistingSessionIds(options.dbPath) : new Set<string>();
   const db = dryRun ? null : new TelemetryDb(options.dbPath);
+  const backfillOwnedSessionIds = db ? loadBackfillOwnedSessionIds(db) : new Set<string>();
 
   if (db) {
     const rows = db.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>;
@@ -507,17 +572,18 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
 
   try {
     for (const candidate of ordered) {
-      const sessionId = candidate.header.id;
+      const sessionId = candidate.sessionId;
       const alreadyInDb = existingSessionIds.has(sessionId);
       const isReferencedParent = referencedParentIds.has(sessionId);
+      const isRefresh = Boolean(
+        !dryRun && alreadyInDb && options.refreshBackfilled && backfillOwnedSessionIds.has(sessionId),
+      );
 
-      // Existing sessions stay untouched so we never double-count random-UUID live rows
-      // or overwrite richer live tool_calls (e.g., nested codemode calls).
-      // Still scan them if a forked child references them as a parent.
-      if (alreadyInDb) {
-        stats.skippedExistingSessions += 1;
-        if (!isReferencedParent) continue;
-      }
+      // Live-recorded sessions stay untouched so we never double-count random-UUID live rows
+      // or overwrite richer live tool_calls. Backfill-owned sessions can be rescanned
+      // incrementally (active pi-swarm transcripts keep growing).
+      if (alreadyInDb && !isRefresh) stats.skippedExistingSessions += 1;
+      if (alreadyInDb && !isReferencedParent && !isRefresh) continue;
 
       const parentInherited = candidate.parentSessionId
         ? inheritedBySessionId.get(candidate.parentSessionId)
@@ -605,7 +671,7 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
         }
 
         if (entryTs > endedAtMs) endedAtMs = entryTs;
-        if (alreadyInDb) return;
+        if (alreadyInDb && !isRefresh) return;
 
         if (obj.type === "custom_message") {
           const ct = typeof obj.customType === "string" ? obj.customType : "";
@@ -840,21 +906,32 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
         });
       }
 
-      if (alreadyInDb) continue;
+      if (alreadyInDb && !isRefresh) continue;
 
       const isFork = Boolean(candidate.parentSessionId && sawOverlapWithParent);
       const isSubagent = Boolean(candidate.parentSessionId && !sawOverlapWithParent);
-      if (isFork) stats.forkedSessions += 1;
-      if (isSubagent) stats.subagentSessions += 1;
+      if (!isRefresh) {
+        if (isFork) stats.forkedSessions += 1;
+        if (isSubagent) stats.subagentSessions += 1;
+      }
 
       const safeStart = startedAtMs;
       const safeEnd = Math.max(safeStart, endedAtMs);
       const runs = reconstructRuns(runEvents);
       const project = resolveProjectCached(candidate.header.cwd || "");
+      const beforeCounts = isRefresh && db
+        ? {
+            prompts: countSessionRows(db, "prompts", sessionId),
+            llmCalls: countSessionRows(db, "llm_calls", sessionId),
+            toolCalls: countSessionRows(db, "tool_calls", sessionId),
+            events: countSessionRows(db, "telemetry_events", sessionId),
+            runs: countSessionRows(db, "agent_runs", sessionId),
+          }
+        : null;
 
       if (!upsertedProjectIds.has(project.id)) {
         upsertedProjectIds.add(project.id);
-        stats.projectsUpserted += 1;
+        if (!isRefresh) stats.projectsUpserted += 1;
       }
 
       if (db) {
@@ -910,6 +987,15 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
               updated_at_ms: r.endMs,
             });
             for (const s of slices) {
+              const existingSlice = db.db
+                .prepare(
+                  `SELECT active_ms, ui_wait_ms FROM agent_run_daily_slices
+                   WHERE run_id = ? AND local_date = ?`,
+                )
+                .get(runId, s.localDate) as { active_ms: number; ui_wait_ms: number } | undefined;
+              const sliceChanged =
+                !existingSlice || existingSlice.active_ms !== s.activeMs || existingSlice.ui_wait_ms !== s.uiWaitMs;
+              if (!sliceChanged) continue;
               db.db
                 .prepare(
                   `INSERT OR REPLACE INTO agent_run_daily_slices (
@@ -919,8 +1005,8 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
                 .run(runId, s.localDate, options.machineId, sessionId, s.activeMs, s.uiWaitMs, r.endMs);
               db.markDirty("day", s.localDate, r.endMs);
               db.markDirty("session", sessionId, r.endMs);
+              stats.slicesInserted += 1;
             }
-            stats.slicesInserted += slices.length;
           }
 
           if (isSubagent && candidate.parentSessionId && llmCallsToInsert.length > 0) {
@@ -938,12 +1024,39 @@ export async function backfillSessions(options: BackfillOptions): Promise<Backfi
         }
       }
 
-      stats.importedSessions += 1;
-      stats.promptsInserted += promptsToInsert.length;
-      stats.llmCallsInserted += llmCallsToInsert.length;
-      stats.toolCallsInserted += toolCallsToInsert.length;
-      stats.agentRunsInserted += runs.length;
-      stats.eventsInserted += eventsToInsert.length;
+      if (isRefresh) {
+        if (db && beforeCounts) {
+          const afterCounts = {
+            prompts: countSessionRows(db, "prompts", sessionId),
+            llmCalls: countSessionRows(db, "llm_calls", sessionId),
+            toolCalls: countSessionRows(db, "tool_calls", sessionId),
+            events: countSessionRows(db, "telemetry_events", sessionId),
+            runs: countSessionRows(db, "agent_runs", sessionId),
+          };
+          const deltas = {
+            prompts: afterCounts.prompts - beforeCounts.prompts,
+            llmCalls: afterCounts.llmCalls - beforeCounts.llmCalls,
+            toolCalls: afterCounts.toolCalls - beforeCounts.toolCalls,
+            events: afterCounts.events - beforeCounts.events,
+            runs: afterCounts.runs - beforeCounts.runs,
+          };
+          if (deltas.prompts + deltas.llmCalls + deltas.toolCalls + deltas.events + deltas.runs > 0) {
+            stats.refreshedSessions += 1;
+          }
+          stats.promptsInserted += deltas.prompts;
+          stats.llmCallsInserted += deltas.llmCalls;
+          stats.toolCallsInserted += deltas.toolCalls;
+          stats.eventsInserted += deltas.events;
+          stats.agentRunsInserted += deltas.runs;
+        }
+      } else {
+        stats.importedSessions += 1;
+        stats.promptsInserted += promptsToInsert.length;
+        stats.llmCallsInserted += llmCallsToInsert.length;
+        stats.toolCallsInserted += toolCallsToInsert.length;
+        stats.agentRunsInserted += runs.length;
+        stats.eventsInserted += eventsToInsert.length;
+      }
     }
   } finally {
     db?.close();

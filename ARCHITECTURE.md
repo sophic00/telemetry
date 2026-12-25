@@ -19,7 +19,7 @@ flowchart LR
     subgraph Agents["Coding Agents (Same machine_id)"]
         PI["Pi extension\n(in-process hooks)"]
         CC["Claude Code\n(settings.json hooks + JSONL)"]
-        AG["Antigravity\n(plugin hooks + transcript + summaries DB)"]
+        AG["Antigravity (2.0/IDE + CLI)\n(plugin hooks + transcript + summaries DB)"]
         OC["OpenCode v2\n(ctx.event.subscribe plugin + opencode.db ro)"]
     end
 
@@ -42,9 +42,9 @@ flowchart LR
 
 | Agent | Session Namespace | Live Capture | Historical / Token Source | Key Rules |
 |---|---|---|---|---|
-| **Pi** | raw UUID | In-process `pi.on(...)` | `extension/src/backfill.ts` | `output` already includes `reasoning`; deduplicates parent `usage_entry:subagent` rows when child `llm_calls` exist. |
+| **Pi** | raw UUID; child run ids namespaced as `<parent>:sub:<runId>` | In-process `pi.on(...)` | `extension/src/backfill.ts` + `agent-telemetry import pi` | `output` already includes `reasoning`; deduplicates parent `usage_entry:subagent` rows when child `llm_calls` exist; backfill incrementally refreshes backfill-owned sessions. |
 | **Claude Code** | `cc:<id>`, `cc:<parent>:sub:<agent>` | `~/.claude/settings.json` command hooks | `~/.claude/projects/*/*.jsonl` (+ `subagents/*.jsonl`) | Deduplicates streaming `assistant` lines by `requestId`; allocates `cost-state` deltas proportionally by weighted tokens; excludes `PermissionRequest` wait intervals from active hours. |
-| **Antigravity** | `ag:<conversationId>` | `~/.gemini/config/plugins/telemetry/hooks.json` | `transcript.jsonl` + read-only `conversation_summaries.db` | Strict protojson hook stdout (`{ decision: "allow" }` for `PreToolUse`/`Stop`, `{}` otherwise); strips effort suffix from model IDs (`gemini-4-neon-xhigh` -> `google / gemini-4-neon`, `xhigh`); skips transcript tools when live hook tools exist. |
+| **Antigravity** | `ag:<conversationId>` | `~/.gemini/config/plugins/telemetry/hooks.json` | `~/.gemini/antigravity-cli` (CLI) or `~/.gemini/antigravity` (2.0/IDE): `transcript.jsonl` + read-only `conversation_summaries.db` | Strict protojson hook stdout (`{ decision: "allow" }` for `PreToolUse`/`Stop`, `{}` otherwise); strips effort suffix from model IDs (`gemini-4-neon-xhigh` -> `google / gemini-4-neon`, `xhigh`); resolves the data root from hook `transcriptPath`; skips transcript tools when live hook tools exist. |
 | **OpenCode** | `oc:<id>` | `~/.config/opencode/plugins/telemetry.js` (`ctx.event.subscribe`: `session.execution.*`, `session.step.*`, `session.compaction.*`) | Read-only `~/.local/share/opencode/opencode.db` | Adds OpenCode's separate `tokens.reasoning` into `output_tokens` and `total_tokens`; tracks `time_updated` cursor incrementally. |
 
 ---

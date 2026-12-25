@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, basename, dirname } from "node:path";
 import { describe, it } from "node:test";
 import { backfillSessions } from "../src/backfill.ts";
 import { TelemetryDb } from "../src/db.ts";
@@ -375,6 +375,252 @@ describe("Pi Telemetry History Backfill", () => {
         assert.equal(tools.totals.totalCalls, 1);
       } finally {
         db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("namespaces duplicate subagent run ids under parents, dedupes usage entries, and incrementally refreshes backfilled sessions", async () => {
+    const dir = makeTempDir();
+    try {
+      const sessionsDir = join(dir, "sessions");
+      const projDir = join(dir, "proj");
+      const dbPath = join(dir, "telemetry.sqlite");
+      const bucket = join(sessionsDir, "--proj--");
+      mkdirSync(bucket, { recursive: true });
+      mkdirSync(projDir, { recursive: true });
+
+      const t0 = new Date(2026, 11, 27, 10, 0, 0, 0).getTime();
+      const parentId1 = "11111111-1111-4111-8111-111111111111";
+      const parentId2 = "22222222-2222-4222-8222-222222222222";
+      const parent1 = join(bucket, `2026-12-27T10-00-00-000Z_${parentId1}.jsonl`);
+      const parent2 = join(bucket, `2026-12-27T10-05-00-000Z_${parentId2}.jsonl`);
+      const child1 = join(dirname(parent1), basename(parent1, ".jsonl"), "children", "sa-1.jsonl");
+      const child2 = join(dirname(parent2), basename(parent2, ".jsonl"), "children", "sa-1.jsonl");
+      mkdirSync(dirname(child1), { recursive: true });
+      mkdirSync(dirname(child2), { recursive: true });
+
+      writeJsonl(parent1, [
+        { type: "session", version: 3, id: parentId1, timestamp: new Date(t0).toISOString(), cwd: projDir },
+        {
+          type: "message",
+          id: "p1-u",
+          parentId: null,
+          timestamp: new Date(t0).toISOString(),
+          message: { role: "user", content: "run swarm", timestamp: t0 },
+        },
+        {
+          type: "message",
+          id: "p1-a",
+          parentId: "p1-u",
+          timestamp: new Date(t0 + 1000).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: usage(10, 5, 0, 0.01),
+            timestamp: t0,
+          },
+        },
+        {
+          type: "usage",
+          id: "p1-ue1",
+          parentId: "p1-a",
+          timestamp: new Date(t0 + 2000).toISOString(),
+          kind: "subagent",
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          usage: usage(100, 20, 0, 0.02),
+          note: "swarm:sw-1:worker-a",
+        },
+      ]);
+      writeJsonl(parent2, [
+        { type: "session", version: 3, id: parentId2, timestamp: new Date(t0 + 60_000).toISOString(), cwd: projDir },
+        {
+          type: "message",
+          id: "p2-u",
+          parentId: null,
+          timestamp: new Date(t0 + 60_000).toISOString(),
+          message: { role: "user", content: "run other swarm", timestamp: t0 + 60_000 },
+        },
+      ]);
+      writeJsonl(child1, [
+        {
+          type: "session",
+          version: 3,
+          id: "sa-1",
+          timestamp: new Date(t0 + 1500).toISOString(),
+          cwd: projDir,
+          parentSession: parent1,
+        },
+        {
+          type: "message",
+          id: "c1-u",
+          parentId: null,
+          timestamp: new Date(t0 + 1500).toISOString(),
+          message: { role: "user", content: "task 1", timestamp: t0 + 1500 },
+        },
+        {
+          type: "message",
+          id: "c1-a",
+          parentId: "c1-u",
+          timestamp: new Date(t0 + 2500).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: usage(200, 40, 0, 0.03),
+            timestamp: t0 + 1500,
+          },
+        },
+      ]);
+      writeJsonl(child2, [
+        {
+          type: "session",
+          version: 3,
+          id: "sa-1",
+          timestamp: new Date(t0 + 61_500).toISOString(),
+          cwd: projDir,
+          parentSession: parent2,
+        },
+        {
+          type: "message",
+          id: "c2-a",
+          parentId: null,
+          timestamp: new Date(t0 + 62_500).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: usage(300, 60, 0, 0.04),
+            timestamp: t0 + 62_500,
+          },
+        },
+      ]);
+
+      const first = await backfillSessions({ dbPath, machineId: "m1", sessionsDir, archiveDir: null });
+      assert.equal(first.importedSessions, 4);
+      assert.equal(first.subagentSessions, 2);
+
+      const db = new TelemetryDb(dbPath);
+      try {
+        const sessionRows = db.db
+          .prepare("SELECT id, is_subagent, parent_session_id FROM sessions ORDER BY id")
+          .all() as Array<{ id: string; is_subagent: number; parent_session_id: string | null }>;
+        assert.deepEqual(
+          sessionRows.map((r) => ({ id: r.id, is_subagent: r.is_subagent, parent_session_id: r.parent_session_id })),
+          [
+            { id: parentId1, is_subagent: 0, parent_session_id: null },
+            { id: `${parentId1}:sub:sa-1`, is_subagent: 1, parent_session_id: parentId1 },
+            { id: parentId2, is_subagent: 0, parent_session_id: null },
+            { id: `${parentId2}:sub:sa-1`, is_subagent: 1, parent_session_id: parentId2 },
+          ],
+        );
+        const usageRow = db.db
+          .prepare("SELECT deduped FROM llm_calls WHERE session_id = ? AND source = 'usage_entry:subagent'")
+          .get(parentId1) as { deduped: number };
+        assert.equal(usageRow.deduped, 1, "parent usage entry must be deduped once child calls exist");
+      } finally {
+        db.close();
+      }
+
+      // Append a new child call + new parent usage entry, then re-import with refresh enabled.
+      writeJsonl(child1, [
+        {
+          type: "session",
+          version: 3,
+          id: "sa-1",
+          timestamp: new Date(t0 + 1500).toISOString(),
+          cwd: projDir,
+          parentSession: parent1,
+        },
+        {
+          type: "message",
+          id: "c1-u",
+          parentId: null,
+          timestamp: new Date(t0 + 1500).toISOString(),
+          message: { role: "user", content: "task 1", timestamp: t0 + 1500 },
+        },
+        {
+          type: "message",
+          id: "c1-a",
+          parentId: "c1-u",
+          timestamp: new Date(t0 + 2500).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: usage(200, 40, 0, 0.03),
+            timestamp: t0 + 1500,
+          },
+        },
+        {
+          type: "message",
+          id: "c1-a2",
+          parentId: "c1-a",
+          timestamp: new Date(t0 + 3500).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: usage(50, 10, 0, 0.005),
+            timestamp: t0 + 3500,
+          },
+        },
+      ]);
+
+      const skip = await backfillSessions({ dbPath, machineId: "m1", sessionsDir, archiveDir: null });
+      assert.equal(skip.importedSessions, 0);
+      assert.equal(skip.refreshedSessions, 0);
+
+      const refresh = await backfillSessions({
+        dbPath,
+        machineId: "m1",
+        sessionsDir,
+        archiveDir: null,
+        refreshBackfilled: true,
+      });
+      assert.equal(refresh.importedSessions, 0);
+      assert.equal(refresh.refreshedSessions, 1);
+      assert.equal(refresh.llmCallsInserted, 1);
+
+      const db2 = new TelemetryDb(dbPath);
+      try {
+        const cnt = db2.db.prepare("SELECT COUNT(*) AS c FROM llm_calls WHERE session_id = ?").get(`${parentId1}:sub:sa-1`) as {
+          c: number;
+        };
+        assert.equal(cnt.c, 2);
+        const session = db2.db.prepare("SELECT ended_at_ms FROM sessions WHERE id = ?").get(`${parentId1}:sub:sa-1`) as {
+          ended_at_ms: number;
+        };
+        assert.equal(session.ended_at_ms, t0 + 3500);
+      } finally {
+        db2.close();
+      }
+
+      // Unchanged refresh must be a no-op and not mark rows dirty.
+      const dbBefore = new TelemetryDb(dbPath);
+      const dirtyBefore = dbBefore.countPendingSyncRows();
+      dbBefore.close();
+      const noop = await backfillSessions({
+        dbPath,
+        machineId: "m1",
+        sessionsDir,
+        archiveDir: null,
+        refreshBackfilled: true,
+      });
+      assert.equal(noop.refreshedSessions, 0);
+      const dbAfter = new TelemetryDb(dbPath);
+      try {
+        assert.deepEqual(dbAfter.countPendingSyncRows(), dirtyBefore);
+      } finally {
+        dbAfter.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

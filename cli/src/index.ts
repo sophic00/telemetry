@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../../core/src/config.ts";
+import { loadConfig, resolveAgentDir } from "../../core/src/config.ts";
 import { TelemetryDb } from "../../core/src/db.ts";
 import { fmtTokens } from "../../core/src/format.ts";
 import { loadPricingCatalog } from "../../core/src/pricing.ts";
@@ -14,6 +14,7 @@ import {
   getToolsBreakdown,
 } from "../../core/src/queries.ts";
 import { TelemetrySyncer } from "../../core/src/sync.ts";
+import { backfillSessions } from "../../extension/src/backfill.ts";
 import { handleAntigravityHook, importAntigravitySessions } from "./antigravity.ts";
 import { handleClaudeHook, importClaudeSessions } from "./claude.ts";
 import { importHermesSessions } from "./hermes.ts";
@@ -175,6 +176,7 @@ async function runImport(args: string[]): Promise<void> {
   const force = flags.has("--force");
   const shouldSync = flags.has("--sync");
   const background = flags.has("--background");
+  const noRefresh = flags.has("--no-refresh");
 
   const cfg = loadConfig();
   const db = dryRun || !cfg.enabled ? null : new TelemetryDb(cfg.dbPath);
@@ -185,6 +187,17 @@ async function runImport(args: string[]): Promise<void> {
   };
 
   try {
+    if (target === "pi" || target === "all") {
+      const agentDir = resolveAgentDir();
+      report.pi = await backfillSessions({
+        dbPath: cfg.dbPath,
+        machineId: cfg.machineId,
+        sessionsDir: join(agentDir, "sessions"),
+        archiveDir: join(agentDir, "session-archive"),
+        dryRun: dryRun || !cfg.enabled,
+        refreshBackfilled: !dryRun && cfg.enabled && !noRefresh,
+      });
+    }
     if (target === "claude" || target === "claude-code" || target === "all") {
       report.claude = await importClaudeSessions(db, cfg, { dryRun, force });
     }
@@ -197,8 +210,10 @@ async function runImport(args: string[]): Promise<void> {
     if (target === "hermes" || target === "all") {
       report.hermes = await importHermesSessions(db, cfg, { dryRun, force });
     }
-    if (!report.claude && !report.antigravity && !report.opencode && !report.hermes) {
-      throw new Error(`Unknown import target: ${target}. Use claude | antigravity | opencode | hermes | all.`);
+    if (!report.pi && !report.claude && !report.antigravity && !report.opencode && !report.hermes) {
+      throw new Error(
+        `Unknown import target: ${target}. Use pi | claude | antigravity | opencode | hermes | all.`,
+      );
     }
 
     if (shouldSync && db && cfg.syncEnabled && cfg.syncUrl && cfg.syncToken) {
@@ -385,7 +400,7 @@ async function main(): Promise<void> {
       "Usage: agent-telemetry <command>",
       "  hook claude <Event>                               Handle Claude Code lifecycle hook (stdin JSON)",
       "  hook antigravity <Event>                          Handle Antigravity lifecycle hook (stdin JSON)",
-      "  import <claude|antigravity|opencode|hermes|all> [flags] Import transcripts/DB (--dry-run --force --sync --background)",
+      "  import <pi|claude|antigravity|opencode|hermes|all> [flags] Import transcripts/DB (--dry-run --force --sync --background --no-refresh)",
       "  reprice [--dry-run] [--sync]                      Backfill API-rate costs on $0 antigravity/claude/opencode rows",
       "  sync [--max-batches N] [--resync-sessions] [--resync-all] [--background] Sync dirty rollups to Cloudflare D1",
       "  stats [today|week|month|agents|projects|models|tools|status]",

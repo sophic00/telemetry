@@ -13,6 +13,11 @@ import type {
 } from "./pi-types.ts";
 import { getProviderPriceMultiplier } from "./pricing.ts";
 import { resolveProject } from "./project.ts";
+import {
+  isPiSubagent,
+  normalizePiSessionId,
+  resolvePiParentSessionId,
+} from "./session-identity.ts";
 import { TelemetrySyncer, type FetchLike } from "./sync.ts";
 import { splitRunAcrossMidnights, toLocalDate, type PauseInterval } from "./time.ts";
 
@@ -204,16 +209,25 @@ export class TelemetryCollector {
 
     const header = ctx.sessionManager.getHeader();
     const rawSessionId = ctx.sessionManager.getSessionId() || header?.id || randomUUID();
+    const envParentSessionId = process.env.PI_SUBAGENT_PARENT_SESSION?.trim() || null;
+    const headerParentSession =
+      typeof header?.parentSession === "string" ? header.parentSession.trim() : "";
     const parentSessionId =
-      process.env.PI_SUBAGENT_PARENT_SESSION?.trim() || header?.parentSession || null;
-    const isSubagent =
-      process.env.PI_SUBAGENT_CHILD === "1" ||
-      process.env.PI_SUBAGENT_CHILD === "true" ||
-      Boolean(process.env.PI_SUBAGENT_PARENT_SESSION?.trim());
-    const isEphemeral = ctx.sessionManager.getSessionFile() ? 0 : 1;
+      envParentSessionId ||
+      (headerParentSession ? resolvePiParentSessionId(headerParentSession) : null);
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    const isSubagent = isPiSubagent({
+      rawSessionId,
+      headerParentSession,
+      sessionFile,
+      envChild: process.env.PI_SUBAGENT_CHILD,
+      envParentSession: process.env.PI_SUBAGENT_PARENT_SESSION,
+    });
+    const isEphemeral = sessionFile ? 0 : 1;
+    const sessionId = normalizePiSessionId(rawSessionId, isSubagent ? parentSessionId : null);
 
     db.upsertSession({
-      id: rawSessionId,
+      id: sessionId,
       machine_id: cfg.machineId,
       project_id: project.id,
       agent: "pi",
@@ -228,11 +242,11 @@ export class TelemetryCollector {
       updated_at_ms: now,
     });
 
-    this.sessionId = rawSessionId;
+    this.sessionId = sessionId;
     this.isSubagent = isSubagent;
     this.parentSessionId = parentSessionId;
 
-    return { db, sessionId: rawSessionId, machineId: cfg.machineId };
+    return { db, sessionId, machineId: cfg.machineId };
   }
 
   private finalizeRun(status: "completed" | "aborted" | "interrupted", endedAtMs: number): void {
@@ -440,6 +454,7 @@ export class TelemetryCollector {
       safe((event, ctx) => {
         const info = this.ensureSession(ctx);
         if (!info) return;
+        this.syncUsageEntries(ctx);
         const now = this.nowFn();
         const msg: AgentMessage = event.message;
 

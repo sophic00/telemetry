@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { TelemetryCollector } from "../src/collector.ts";
@@ -1003,6 +1003,105 @@ describe("Pi Telemetry Extension", () => {
       assert.ok(Math.abs(rows[2].cost_total - 0.001) < 1e-9, `expected off-peak 0.001, got ${rows[2].cost_total}`);
 
       await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("captures in-process pi-subagents child sessions with namespaced ids and parent dedup", async () => {
+    const dir = makeTempDir();
+    const now = new Date(2026, 11, 27, 10, 0, 0, 0).getTime();
+    try {
+      const parentId = "11111111-1111-4111-8111-111111111111";
+      const parentFile = join(dir, `2026-12-27T10-00-00-000Z_${parentId}.jsonl`);
+      const childFile = join(dirname(parentFile), basename(parentFile, ".jsonl"), "children", "sa-1.jsonl");
+      const parentEntries: SessionEntry[] = [
+        {
+          type: "usage",
+          id: "u-parent-sub",
+          parentId: null,
+          timestamp: new Date(now).toISOString(),
+          kind: "subagent",
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          usage: makeUsage({ input: 50, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 60 }),
+        },
+      ];
+
+      const parentHarness = new MockPiHarness();
+      const parentCollector = new TelemetryCollector({ loadConfigFn: () => makeConfig(dir), nowFn: () => now });
+      parentCollector.attach(parentHarness.api);
+      const parentCtx = parentHarness.makeContext({
+        cwd: dir,
+        sessionId: parentId,
+        sessionFile: parentFile,
+        entries: parentEntries,
+      });
+      await parentHarness.emit("session_start", { type: "session_start", reason: "startup" }, parentCtx);
+
+      // In-process child: no PI_SUBAGENT_* env; header.parentSession + children/ layout identify it.
+      const childHarness = new MockPiHarness();
+      const childCollector = new TelemetryCollector({ loadConfigFn: () => makeConfig(dir), nowFn: () => now });
+      childCollector.attach(childHarness.api);
+      const childCtx = childHarness.makeContext({
+        cwd: dir,
+        sessionId: "sa-1",
+        sessionFile: childFile,
+        parentSession: parentFile,
+        mode: "print",
+      });
+      await childHarness.emit("session_start", { type: "session_start", reason: "startup" }, childCtx);
+      await childHarness.emit(
+        "message_end",
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "opencode-go",
+            model: "deepseek-v4.1-flash",
+            stopReason: "stop",
+            usage: makeUsage({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 120 }),
+            timestamp: now,
+          },
+        },
+        childCtx,
+      );
+
+      const db = parentCollector.getDb()!;
+      const childRow = db.db
+        .prepare("SELECT id, is_subagent, parent_session_id FROM sessions WHERE id = ?")
+        .get(`${parentId}:sub:sa-1`) as { id: string; is_subagent: number; parent_session_id: string };
+      assert.equal(childRow.is_subagent, 1);
+      assert.equal(childRow.parent_session_id, parentId);
+
+      const usageRow = db.db
+        .prepare("SELECT deduped FROM llm_calls WHERE session_id = ? AND source = 'usage_entry:subagent'")
+        .get(parentId) as { deduped: number };
+      assert.equal(usageRow.deduped, 1, "child assistant call should dedupe parent usage entry");
+
+      // Late usage entries appended to the parent are picked up on message_end.
+      parentEntries.push({
+        type: "usage",
+        id: "u-parent-warm",
+        parentId: null,
+        timestamp: new Date(now + 1000).toISOString(),
+        kind: "cache_warm",
+        provider: "opencode-go",
+        model: "deepseek-v4.1-flash",
+        usage: makeUsage({ input: 0, output: 0, cacheRead: 40, cacheWrite: 0, reasoning: 0, totalTokens: 40 }),
+      });
+      await parentHarness.emit(
+        "message_end",
+        { type: "message_end", message: { role: "user", content: "wake", timestamp: now + 1000 } },
+        parentCtx,
+      );
+      const warmRow = db.db
+        .prepare("SELECT COUNT(*) AS c FROM llm_calls WHERE session_id = ? AND source = 'usage_entry:cache_warm'")
+        .get(parentId) as { c: number };
+      assert.equal(warmRow.c, 1);
+
+      await childHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, childCtx);
+      await parentHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, parentCtx);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
