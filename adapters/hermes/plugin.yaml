@@ -1,0 +1,8 @@
+name: agent-telemetry
+version: "0.1.0"
+description: "Local-first usage tracking for Hermes Agent — imports Hermes state.db into agent-telemetry and syncs to the shared dashboard."
+provides_hooks:
+  - on_session_open
+  - on_session_end
+  - on_session_finalize
+  - on_session_reset
