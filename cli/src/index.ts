@@ -16,6 +16,7 @@ import {
 import { TelemetrySyncer } from "../../core/src/sync.ts";
 import { handleAntigravityHook, importAntigravitySessions } from "./antigravity.ts";
 import { handleClaudeHook, importClaudeSessions } from "./claude.ts";
+import { importHermesSessions } from "./hermes.ts";
 import { installAdapters } from "./install.ts";
 import { importOpenCodeSessions } from "./opencode.ts";
 
@@ -193,8 +194,11 @@ async function runImport(args: string[]): Promise<void> {
     if (target === "opencode" || target === "all") {
       report.opencode = await importOpenCodeSessions(db, cfg, { dryRun, full: force });
     }
-    if (!report.claude && !report.antigravity && !report.opencode) {
-      throw new Error(`Unknown import target: ${target}. Use claude | antigravity | opencode | all.`);
+    if (target === "hermes" || target === "all") {
+      report.hermes = await importHermesSessions(db, cfg, { dryRun, force });
+    }
+    if (!report.claude && !report.antigravity && !report.opencode && !report.hermes) {
+      throw new Error(`Unknown import target: ${target}. Use claude | antigravity | opencode | hermes | all.`);
     }
 
     if (shouldSync && db && cfg.syncEnabled && cfg.syncUrl && cfg.syncToken) {
@@ -370,6 +374,7 @@ async function main(): Promise<void> {
       claude: all || flags.has("--claude"),
       antigravity: all || flags.has("--antigravity"),
       opencode: all || flags.has("--opencode"),
+      hermes: all || flags.has("--hermes"),
     });
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -380,11 +385,11 @@ async function main(): Promise<void> {
       "Usage: agent-telemetry <command>",
       "  hook claude <Event>                               Handle Claude Code lifecycle hook (stdin JSON)",
       "  hook antigravity <Event>                          Handle Antigravity lifecycle hook (stdin JSON)",
-      "  import <claude|antigravity|opencode|all> [flags]  Import transcripts/DB (--dry-run --force --sync --background)",
+      "  import <claude|antigravity|opencode|hermes|all> [flags] Import transcripts/DB (--dry-run --force --sync --background)",
       "  reprice [--dry-run] [--sync]                      Backfill API-rate costs on $0 antigravity/claude/opencode rows",
       "  sync [--max-batches N] [--resync-sessions] [--resync-all] [--background] Sync dirty rollups to Cloudflare D1",
       "  stats [today|week|month|agents|projects|models|tools|status]",
-      "  install [--claude|--antigravity|--opencode|--all] Wire local hooks/plugins idempotently",
+      "  install [--claude|--antigravity|--opencode|--hermes|--all] Wire local hooks/plugins idempotently",
     ].join("\n"),
   );
   if (cmd && cmd !== "--help" && cmd !== "-h") {

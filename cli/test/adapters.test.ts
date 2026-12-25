@@ -12,6 +12,7 @@ import { PricingCatalog } from "../../core/src/pricing.ts";
 import { getAgentsBreakdown, getModelsBreakdown, getToolsBreakdown } from "../../core/src/queries.ts";
 import { handleAntigravityHook, importAntigravitySessions } from "../src/antigravity.ts";
 import { handleClaudeHook, importClaudeSessions, syncClaudeTranscript } from "../src/claude.ts";
+import { importHermesSessions } from "../src/hermes.ts";
 import { importOpenCodeSessions } from "../src/opencode.ts";
 
 function makeTempDir(prefix = "agent-telemetry-cli-test-"): string {
@@ -1416,5 +1417,184 @@ describe("Multi-Agent Adapters", () => {
     assert.equal(sub.signal.aborted, true);
     await delay(110);
     assert.equal(spawns.length, 2);
+  });
+  it("imports Hermes state.db sessions, prompts, tools, usage, and incremental updates", async () => {
+    const dir = makeTempDir();
+    try {
+      const cfg = makeConfig(dir);
+      const db = new TelemetryDb(cfg.dbPath);
+      const hermesDbPath = join(dir, "state.db");
+      const projDir = join(dir, "hermes-project");
+      mkdirSync(projDir, { recursive: true });
+
+      const hermes = new DatabaseSync(hermesDbPath);
+      hermes.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          source TEXT,
+          model TEXT,
+          started_at REAL,
+          ended_at REAL,
+          parent_session_id TEXT,
+          input_tokens INTEGER,
+          output_tokens INTEGER,
+          cache_read_tokens INTEGER,
+          cache_write_tokens INTEGER,
+          reasoning_tokens INTEGER,
+          cwd TEXT,
+          git_branch TEXT,
+          billing_provider TEXT,
+          estimated_cost_usd REAL,
+          actual_cost_usd REAL,
+          cost_status TEXT,
+          title TEXT,
+          message_count INTEGER,
+          api_call_count INTEGER,
+          last_activity_at REAL
+        );
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT,
+          tool_call_id TEXT,
+          tool_calls TEXT,
+          tool_name TEXT,
+          timestamp REAL NOT NULL,
+          finish_reason TEXT,
+          _compressed_summary INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_model_usage (
+          session_id TEXT NOT NULL,
+          model TEXT NOT NULL,
+          billing_provider TEXT NOT NULL DEFAULT '',
+          task TEXT NOT NULL DEFAULT '',
+          api_call_count INTEGER NOT NULL DEFAULT 0,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_usd REAL NOT NULL DEFAULT 0,
+          actual_cost_usd REAL NOT NULL DEFAULT 0,
+          first_seen REAL,
+          last_seen REAL
+        );
+      `);
+      const t0 = new Date(2026, 11, 20, 10, 0, 0, 0).getTime();
+      const sec = (ms: number) => ms / 1000;
+      hermes
+        .prepare(
+          `INSERT INTO sessions (
+             id, source, model, started_at, ended_at, parent_session_id,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+             cwd, git_branch, billing_provider, estimated_cost_usd, actual_cost_usd, cost_status,
+             title, message_count, api_call_count, last_activity_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "hermes-sess-1", "local", "deepseek-v4.1-flash", sec(t0), sec(t0 + 5_000), null,
+          250, 110, 1000, 0, 20, projDir, "main", "opencode-go", 0.01, null, "estimated",
+          "Hermes test session", 4, 2, sec(t0 + 5_000),
+        );
+      hermes
+        .prepare(
+          `INSERT INTO session_model_usage (
+             session_id, model, billing_provider, task, api_call_count,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+             estimated_cost_usd, actual_cost_usd, first_seen, last_seen
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("hermes-sess-1", "deepseek-v4.1-flash", "opencode-go", "", 2, 200, 100, 1000, 0, 20, 0.01, 0, sec(t0 + 1_000), sec(t0 + 4_000));
+      hermes
+        .prepare(
+          `INSERT INTO session_model_usage (
+             session_id, model, billing_provider, task, api_call_count,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+             estimated_cost_usd, actual_cost_usd, first_seen, last_seen
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("hermes-sess-1", "deepseek-v4.1-flash", "opencode-go", "title_generation", 1, 50, 10, 0, 0, 0, 0, 0, sec(t0 + 500), sec(t0 + 500));
+
+      const insertMessage = hermes.prepare(
+        `INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, finish_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertMessage.run("hermes-sess-1", "user", "hello hermes", null, null, null, sec(t0), null);
+      insertMessage.run(
+        "hermes-sess-1",
+        "assistant",
+        "",
+        null,
+        JSON.stringify([{ id: "call-1", function: { name: "terminal" } }]),
+        null,
+        sec(t0 + 2_000),
+        "tool_calls",
+      );
+      insertMessage.run("hermes-sess-1", "tool", '{"output":"ok"}', "call-1", null, "terminal", sec(t0 + 3_000), null);
+      insertMessage.run("hermes-sess-1", "assistant", "done", null, null, null, sec(t0 + 5_000), "stop");
+
+      const first = await importHermesSessions(db, cfg, { hermesDbPath });
+      assert.deepEqual(first.errors, []);
+      assert.equal(first.sessionsScanned, 1);
+      assert.equal(first.sessionsImported, 1);
+      assert.equal(first.promptsInserted, 1);
+      assert.equal(first.llmCallsInserted, 3);
+      assert.equal(first.toolCallsInserted, 1);
+      assert.equal(first.agentRunsUpserted, 1);
+
+      const usage = db.db
+        .prepare("SELECT COUNT(*) c, SUM(input_tokens) inp, SUM(output_tokens) outp, SUM(cache_read_tokens) cr FROM llm_calls WHERE session_id = ?")
+        .get("hermes:hermes-sess-1") as { c: number; inp: number; outp: number; cr: number };
+      assert.equal(usage.c, 3);
+      assert.equal(usage.inp, 250);
+      assert.equal(usage.outp, 110);
+      assert.equal(usage.cr, 1000);
+      const tool = db.db
+        .prepare("SELECT tool_name, duration_ms, is_error, blocked FROM tool_calls WHERE session_id = ?")
+        .get("hermes:hermes-sess-1") as { tool_name: string; duration_ms: number; is_error: number; blocked: number };
+      assert.equal(tool.tool_name, "terminal");
+      assert.equal(tool.duration_ms, 1000);
+      assert.equal(tool.is_error, 0);
+      assert.equal(tool.blocked, 0);
+      const sess = db.db
+        .prepare("SELECT agent, mode, project_id, session_name FROM sessions WHERE id = ?")
+        .get("hermes:hermes-sess-1") as { agent: string; mode: string; project_id: string; session_name: string };
+      assert.equal(sess.agent, "hermes");
+      assert.equal(sess.mode, "local");
+      assert.equal(sess.session_name, "Hermes test session");
+
+      const second = await importHermesSessions(db, cfg, { hermesDbPath });
+      assert.equal(second.skippedUnchanged, 1);
+      assert.equal(second.sessionsImported, 0);
+
+      // Grow the session: replacement import must update rows without duplicating them.
+      hermes
+        .prepare("UPDATE session_model_usage SET api_call_count = 3, input_tokens = 300, output_tokens = 150, last_seen = ? WHERE session_id = ? AND task = ''")
+        .run(sec(t0 + 6_000), "hermes-sess-1");
+      hermes
+        .prepare("UPDATE sessions SET input_tokens = 350, output_tokens = 160, api_call_count = 3, message_count = 6, last_activity_at = ?, ended_at = ? WHERE id = ?")
+        .run(sec(t0 + 6_000), sec(t0 + 6_000), "hermes-sess-1");
+      insertMessage.run("hermes-sess-1", "user", "second prompt", null, null, null, sec(t0 + 5_500), null);
+      insertMessage.run("hermes-sess-1", "assistant", "second done", null, null, null, sec(t0 + 6_000), "stop");
+
+      const third = await importHermesSessions(db, cfg, { hermesDbPath });
+      assert.deepEqual(third.errors, []);
+      assert.equal(third.sessionsImported, 1);
+      const after = db.db
+        .prepare("SELECT COUNT(*) c, SUM(input_tokens) inp FROM llm_calls WHERE session_id = ?")
+        .get("hermes:hermes-sess-1") as { c: number; inp: number };
+      assert.equal(after.c, 4);
+      assert.equal(after.inp, 350);
+      const promptsAfter = db.db
+        .prepare("SELECT COUNT(*) c FROM prompts WHERE session_id = ?")
+        .get("hermes:hermes-sess-1") as { c: number };
+      assert.equal(promptsAfter.c, 2);
+
+      hermes.close();
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
